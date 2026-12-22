@@ -2,7 +2,7 @@
 import copy, os, shutil, sys, tempfile, unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from fixtures import HOME, Case, Claude, afa, at, flags  # noqa: E402
+from fixtures import HOME, Case, Claude, afa, at, flags, iso, write_jsonl  # noqa: E402
 
 D = HOME + "/Downloads/"
 REMOVED = lambda n, node=5: (D + n, flags("removed"), node)
@@ -247,6 +247,37 @@ class EndToEnd(Base):
                 self.verdict(f, "AI_CONFIRMED", "R1")
                 self.assertTrue(any(word in m for m in f["mixed_window"]), f["mixed_window"])
                 self.assertTrue(any("mixed window" in n for n in f["notes"]))
+
+    def two_agents(self, codex_exit=0, shell=False, fse=True):
+        """Claude Code at minute 2 and Codex at minute 4 run the same kind of command on one file, in one FSEvents window."""
+        c = self.case().claude(Claude().tool(at(2), command="touch -t 202601010000 a.docx"))
+        write_jsonl(c.path("rollout-x.jsonl"), [
+            {"timestamp": iso(at(3)), "type": "session_meta", "payload": {"id": "c1", "cwd": D, "originator": "codex_cli", "cli_version": "1"}},
+            {"timestamp": iso(at(4)), "type": "event_msg", "payload": {"type": "exec_command_end", "command": ["zsh", "-lc", "touch -t 202602020000 a.docx"],
+             "cwd": D, "exit_code": codex_exit, "aggregated_output": "", "source": "agent"}}])
+        if shell:
+            c.shell("cd ~/Downloads", "touch -t 202603030000 a.docx")
+        c.fse((at(5), [(D + "a.docx", flags("inode_meta_mod"), 5)] if fse else [])).run()
+        return [f for f in c.findings if f["path"] == D + "a.docx" and f["action"] == "timestamp_change"]
+
+    def test_agents_in_one_window_are_reported_separately(self):
+        fs = self.two_agents()
+        self.assertEqual([(f["author"], f["executor"], f["verdict"], len(f["commands"])) for f in fs],
+                         [("Claude(Code)", "Claude(Code)", "AI_CONFIRMED", 1), ("ChatGPT(Codex)", "ChatGPT(Codex)", "AI_CONFIRMED", 1)])
+        for f, other in zip(fs, ("ChatGPT(Codex)", "Claude(Code)")):
+            self.assertTrue(any(m.startswith(other + " also recorded") for m in f["mixed_window"]), f["mixed_window"])
+
+    def test_split_without_fsevents_confirms_nobody(self):
+        self.assertEqual([f["verdict"] for f in self.two_agents(fse=False)], ["SESSION_RECORD_ONLY"] * 2)
+
+    def test_failed_agent_is_not_credited_with_the_other_agents_change(self):
+        self.assertEqual({f["author"]: f["verdict"] for f in self.two_agents(codex_exit=1)},
+                         {"Claude(Code)": "AI_CONFIRMED", "ChatGPT(Codex)": "ATTEMPT_ONLY"})
+
+    def test_user_record_keeps_the_conflict_whole(self):
+        for code in (0, 1):
+            fs = self.two_agents(codex_exit=code, shell=True)
+            self.assertEqual([f["verdict"] for f in fs if f["window_kst"]], ["CONFLICT"], [(f["verdict"], f["author"]) for f in fs])
 
     def test_R3_inferred_path_needs_another_artifact(self):
         c = self.case().shell("rm q.docx").run()

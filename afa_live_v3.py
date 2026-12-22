@@ -14,7 +14,7 @@ import argparse, fnmatch, glob, json, os, plistlib, posixpath, re, sqlite3, stru
 from datetime import datetime, timedelta, timezone
 from urllib.parse import unquote
 
-VERSION = "3.3"
+VERSION = "3.4"
 KST = 9 * 3600
 DISPLAY_TZ = timezone(timedelta(seconds=KST))
 
@@ -2986,18 +2986,28 @@ def attribute(events, ctx):
     una = {"fsevents", "shell_history", "office_bookmark", "knowledgeC", "trash_origin", "tcc"} - ctx.available
     missing_stores = ["%s was used on this host (%s) but its session store was not collected" % (ACTOR_LABEL[a], why)
                       for a, why in sorted(ctx.presence.items()) if a not in ctx.collected]
+    units = [x for u in units for x in split_by_agent(u)]
     findings, shared = [], {}
     for u in units:
         if u["g"]:
             for c in u["claims"]:
-                shared.setdefault((u["path"], _win_key(u["g"])), set()).add((
-                    ACTOR_LABEL.get(c.actor_family, "User (shell)") if c.origin != "human" else "User", ACTION_LABEL[u["action"]], c.status))
+                k = (ACTOR_LABEL.get(c.actor_family, "User (shell)") if c.origin != "human" else "User", ACTION_LABEL[u["action"]], c.status)
+                shared.setdefault((u["path"], _win_key(u["g"])), {}).setdefault(k, set()).add(kst_str(c.ts))
     ctx.idle_sessions = uncollected_session_activity(ctx)
     for u in units:
-        u["shared"] = shared.get((u["path"], _win_key(u["g"])), set()) if u["g"] else set()
+        u["shared"] = shared.get((u["path"], _win_key(u["g"])), {}) if u["g"] else {}
         findings.append(_judge_unit(u, ctx, office, sfl, proposals, unresolved_agent, agent_paths, una, missing_stores))
-    findings.sort(key=lambda r: (r["path"], r["window"][1] or r["time"] or "", r["action"]))
+    findings.sort(key=lambda r: (r["path"], r["window"][1] or r["time"] or "", r["action"], r["time"] or ""))
     return findings
+
+
+def split_by_agent(u):
+    """Separate findings for agents that each recorded the same action on one path in one window: they acted
+    independently, not together. Units that also hold user records stay whole, so that R5 and R7b see all of them."""
+    fams = sorted({c.actor_family or "" for c in u["claims"]})
+    if len(fams) < 2 or any(c.layer != "agent" or c.origin != "agent" for c in u["claims"]):
+        return [u]
+    return [dict(u, claims=[c for c in u["claims"] if (c.actor_family or "") == f]) for f in fams]
 
 
 def uncollected_session_activity(ctx):
@@ -3023,9 +3033,9 @@ def window_company(u, ctx):
     if any(_DOWNLOAD.search(rename_peers(ctx, e)[0] or "") for e in g["events"]):
         out.append("a browser download was saved to the path")
     mine = {ACTOR_LABEL.get(c.actor_family, "User (shell)") if c.origin != "human" else "User" for c in u["claims"]}
-    for who, act, st in sorted(u.get("shared", ())):
+    for (who, act, st), times in sorted(u.get("shared", {}).items()):
         if who not in mine:
-            out.append("%s also recorded: %s (%s)" % (who, act, st))
+            out.append("%s also recorded: %s (%s%s)" % (who, act, st, "".join(", " + t for t in sorted(x for x in times if x))))
     idle = sorted(ctx.idle_sessions.get((g["t0"], g["t1"]), set()))
     if idle:
         out.append("session files not in the collection were written: " + ", ".join(idle))
@@ -3153,8 +3163,6 @@ def _judge_unit(u, ctx, office, sfl, proposals, unresolved_agent, agent_paths, u
         last = max(rng) if rng else None
         if last and ex[-1].ts and ex[-1].ts > last:
             notes.append("the execution is later than the last FSEvents log (%s KST)" % kst_str(last))
-    if len(set(c.actor_family for c in ex)) > 1:
-        notes.append("more than one agent recorded an execution in this window")
     iso = lambda t: t.isoformat() if t else None
     ts = max((c.ts for c in cs if c.ts), default=None)
     r.update({"path": path, "linked_paths": others, "renames": [list(l) for l in links], "action": action,
