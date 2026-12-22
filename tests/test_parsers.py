@@ -132,6 +132,25 @@ class Collection(unittest.TestCase):
         e = next(e for e in c.events if e.source == "os.trash_origin")
         self.assertEqual((e.ts, e.target), (None, D + "a.png"))
 
+    def test_transfer_commands(self):
+        def ops(cmd):
+            return [(o["action"], [p.replace(D, "") for p in o["paths"]]) for o in afa.parse_command(cmd, afa.ShellState(D[:-1], HOME))]
+        for cmd, want in {
+            "rsync -a a.docx /Volumes/U/": [("file_copy", ["/Volumes/U/a.docx"])],
+            "rsync -av --exclude x d/ /Volumes/U/d/": [("file_copy", ["/Volumes/U/d"])],
+            "rsync -an a.docx /Volumes/U/": [], "rsync --dry-run a.docx b.docx": [],
+            "rsync -e 'ssh -p 2' a.docx me@h:/in/": [("upload", ["a.docx"])],
+            "rsync --remove-source-files a.docx /Volumes/U/": [("file_copy", ["/Volumes/U/a.docx"]), ("file_delete", ["a.docx"])],
+            "scp -P 22 a.docx b.pdf h:/x": [("upload", ["a.docx"]), ("upload", ["b.pdf"])],
+            "scp h:/x/c.docx .": [("file_copy", ["c.docx"])],
+            "rclone copy a.docx r:dir": [("upload", ["a.docx"])], "rclone copy r:dir/z.pdf out": [("file_copy", ["out/z.pdf"])],
+            "rclone move a.docx r:": [("upload", ["a.docx"]), ("file_delete", ["a.docx"])], "rclone ls r:": [],
+            "install -m 644 a.docx b.docx": [("file_copy", ["b.docx"])], "install -d out": [],
+            "curl -T a.docx https://h.test/": [("upload", ["a.docx"])], "curl -F file=@a.docx https://h.test/": [("upload", ["a.docx"])],
+            "curl --data-binary @a.docx https://h.test/": [("upload", ["a.docx"])], "curl -d q=1 https://h.test/": [], "curl https://h.test/": [],
+        }.items():
+            self.assertEqual(ops(cmd), want, cmd)
+
     def test_edit_tools_and_codex(self):
         self.c.claude(Claude().tool(at(1), name="Edit", file_path=D + "a.txt"))
         item = lambda **k: {"timestamp": iso(at(2)), "type": "event_msg", "payload": {"type": "item_completed", "item": k}}

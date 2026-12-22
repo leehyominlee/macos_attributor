@@ -3,7 +3,7 @@ from __future__ import annotations
 import glob, json, os, re, sqlite3
 from datetime import datetime, timezone
 
-from .config import to_utc
+from .config import to_utc, kst_str
 from .paths import Event, norm_path
 from .commands import ShellState, command_events
 from .collect_os import _rb, open_db_copy
@@ -330,6 +330,16 @@ def _cmd_text(c):
     return m.group(2) if m else (c or "")
 
 
+def _clock(ts, a, b):
+    """Codex writes a record when the item completes; in the examined sessions both times are equal.
+    A gap of more than a minute, or an end before the start, means that one of the times is not original."""
+    if a and b and b < a:
+        return "the record says it ended (%s KST) before it started (%s KST)" % (kst_str(b), kst_str(a))
+    if ts and b and abs((ts - b).total_seconds()) > 60:
+        return "the record was written at %s KST but says it ran until %s KST" % (kst_str(ts), kst_str(b))
+    return None
+
+
 def _codex_exec(ev, ctx, source, ts, it, sid, fgn, cwd):
     g = lambda *ks: next((it[k] for k in ks if it.get(k) is not None), None)
     cmd, code, stat = _cmd_text(g("command")), g("exit_code", "exitCode"), str(g("status") or "").lower()
@@ -349,7 +359,7 @@ def _codex_exec(ev, ctx, source, ts, it, sid, fgn, cwd):
     st = ShellState(norm_path(g("cwd") or cwd), ctx.home)
     fam = "codex"
     ev += command_events(ts, source, cmd, st, fam, status=status, reason=reason, origin="human" if human else "agent",
-                         session=sid, foreign=fgn, t0=a or ts, t1=b or ts)
+                         session=sid, foreign=fgn, t0=a or ts, t1=b or ts, clock=_clock(ts, a, b))
     if status != "executed" and not human:
         ev.append(Event(ts, "agent", source, "proposal", _snippet(cmd), "command without a successful result", fam,
                         status="proposed", command=cmd, session=sid, foreign=fgn))
@@ -372,7 +382,8 @@ def _codex_change(ev, ctx, source, ts, it, sid, fgn, cwd):
         ev.append(Event(ts, "agent", source, act, ch.get("path") or "", "fileChange:%s" % kind.get("type"), "codex",
                         paths=[full] if full else [], unresolved=[] if full else [str(ch.get("path"))],
                         links=[(full, new)] if full and new else [], status=status, reason=stat or "no status recorded",
-                        origin="agent", session=sid, foreign=fgn, t0=ts, t1=ts))
+                        origin="agent", session=sid, foreign=fgn, t0=ts, t1=ts,
+                        clock=_clock(ts, to_utc(it.get("started_at_ms")), to_utc(it.get("completed_at_ms")))))
 
 
 def c_codex(dbs, files, rep, ctx, tmp):

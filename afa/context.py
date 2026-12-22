@@ -81,6 +81,7 @@ class Context:
         self.available = set()                 # evidence sources that were collected
         self.windows_trusted = True
         self.fse_kept_all = True
+        self.log_windows = None                # time windows of the FSEvents logs, filled on first use
 
     @property
     def user(self):

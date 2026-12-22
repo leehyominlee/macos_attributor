@@ -17,7 +17,7 @@ from urllib.parse import unquote
 
 # ═════ afa/config.py ═════
 
-VERSION = "3.4"
+VERSION = "3.5"
 KST = 9 * 3600
 DISPLAY_TZ = timezone(timedelta(seconds=KST))
 
@@ -30,7 +30,7 @@ ACTION_LABEL = {
     "file_delete": "Delete", "trash": "Move to Trash", "trash_empty": "Delete from Trash",
     "timestamp_change": "Timestamp change", "secure_delete": "Secure delete",
     "mru_wipe": "Recent-list wipe", "archive": "Archive", "file_move": "Move/rename",
-    "file_copy": "Copy", "content_modify": "Content change", "create": "Create",
+    "file_copy": "Copy", "upload": "Upload/send", "content_modify": "Content change", "create": "Create",
     "volume_op": "Volume operation", "tool_call": "Tool call", "refusal": "Refusal",
     "user_message": "User instruction", "shell_cmd": "Shell command", "app_focus": "App focus",
     "model_message": "Model response", "mru_touch": "Recent-list entry", "proposal": "Command proposed",
@@ -38,7 +38,7 @@ ACTION_LABEL = {
 }
 # Actions that produce an attribution finding.
 AF_ACTIONS = {"file_delete", "trash", "trash_empty", "timestamp_change", "secure_delete", "mru_wipe",
-              "archive", "file_move", "file_copy", "content_modify", "create", "volume_op"}
+              "archive", "file_move", "file_copy", "content_modify", "create", "volume_op", "upload"}
 
 DOC_EXT = {"docx", "doc", "xlsx", "xlsm", "xls", "pptx", "ppt", "pdf", "txt", "csv", "tsv", "rtf", "md",
            "key", "numbers", "pages", "hwp", "hwpx", "json", "xml", "html", "eml", "sqlite", "db", "log"}
@@ -155,12 +155,13 @@ class Event:
     """One record. status: executed | attempt | unknown | proposed | observed."""
     __slots__ = ("ts", "t0", "t1", "layer", "source", "action", "target", "detail", "actor_family", "paths",
                  "inputs", "links", "status", "origin", "reason", "session", "foreign", "unresolved",
-                 "path_basis", "command", "node", "flags", "eid", "count", "only_if", "file_type")
+                 "path_basis", "command", "node", "flags", "eid", "count", "only_if", "file_type", "clock")
 
     def __init__(self, ts, layer, source, action, target="", detail="", actor_family=None, **kw):
         self.ts, self.layer, self.source, self.action = ts, layer, source, action
         self.target, self.detail, self.actor_family = target, detail, actor_family
         self.only_if = self.file_type = None    # `find` conditions that were not evaluated; f or d
+        self.clock = None                       # disagreement between two times of the same record
         self.t0 = self.t1 = self.reason = self.session = self.origin = self.node = self.eid = None
         self.paths, self.inputs, self.links, self.unresolved, self.flags = [], [], [], [], ()
         self.status, self.path_basis, self.command, self.foreign, self.count = "observed", "explicit", "", False, 1
@@ -174,7 +175,7 @@ class Event:
                 "detail": self.detail, "actor_family": self.actor_family, "origin": self.origin,
                 "status": self.status, "reason": self.reason, "paths": self.paths, "inputs": self.inputs,
                 "links": self.links, "unresolved": self.unresolved, "path_basis": self.path_basis,
-                "session": self.session, "foreign_host": self.foreign, "flags": list(self.flags)}
+                "session": self.session, "clock_mismatch": self.clock, "foreign_host": self.foreign, "flags": list(self.flags)}
 
 
 # ═════ afa/commands.py ═════
@@ -510,6 +511,81 @@ def _dest_pairs(srcs, dst, raw_dst, P, state):
     return [(P(s), d + "/" + s.rstrip("/").rsplit("/", 1)[-1] if is_dir else d) for s in srcs]
 
 
+def _is_remote(a):
+    """host:path, remote:path or scheme://... as used by rsync, scp and rclone."""
+    return bool(re.match(r"(?!file:)[A-Za-z][\w+.-]*://|[^/:]+:", a))
+
+
+def _transfer_ops(verb, args, P, state):
+    """rsync, scp, rclone and install: local copies, downloads and copies sent to another host."""
+    drop = to_file = False
+    if verb == "rclone":
+        sub_cmd = next((a for a in args if not a.startswith("-")), "")
+        if sub_cmd not in ("copy", "copyto", "sync", "move", "moveto"):
+            return []
+        args = list(args); args.remove(sub_cmd)
+        opts, rest = _opts_and_args(args, ("--config", "--include", "--exclude", "--filter", "--filter-from", "--files-from",
+                                           "--transfers", "--checkers", "--bwlimit", "--log-file", "--log-level", "--max-age", "--min-age"))
+        drop, to_file = sub_cmd.startswith("move"), sub_cmd.endswith("to")
+    elif verb == "rsync":
+        opts, rest = _opts_and_args(args, ("-e", "--rsh", "-f", "--filter", "--exclude", "--exclude-from", "--include", "--include-from",
+                                           "--files-from", "--rsync-path", "--log-file", "--password-file", "--port", "--bwlimit",
+                                           "--backup-dir", "--suffix", "--temp-dir", "-T", "--partial-dir", "--timeout", "-B", "-M"))
+        drop = "--remove-source-files" in opts
+    elif verb == "scp":
+        opts, rest = _opts_and_args(args, ("-i", "-P", "-o", "-F", "-c", "-l", "-S", "-J", "-D", "-X"))
+    else:
+        opts, rest = _opts_and_args(args, ("-m", "-o", "-g", "-f", "-B", "-S", "-t"))
+        if any(re.match(r"-\w*d", o) for o in opts):
+            return []                           # install -d only creates folders
+    if verb in ("rsync", "rclone") and any(o == "--dry-run" or re.match(r"-[A-Za-z]*n", o) for o in opts):
+        return []
+    if len(rest) < 2:
+        return []
+    srcs, dst, out = rest[:-1], rest[-1], []
+    local = [s for s in srcs if not _is_remote(s)]
+    if _is_remote(dst):
+        out += [_op("upload", [P(s)], unresolved=[] if P(s) else [s], note="%s to another host" % verb) for s in local]
+    else:
+        for s in srcs:
+            name = s.split(":", 1)[1] if _is_remote(s) else s
+            if verb == "rclone":                # the destination is a folder, except for copyto and moveto
+                d = P(dst)
+                if d and not to_file and ext_of(name):
+                    d += "/" + name.rsplit("/", 1)[-1]
+            elif verb == "rsync" and s.endswith("/"):
+                d = P(dst)                      # the contents of the folder go into the destination
+            else:
+                raw = dst if len(srcs) == 1 else dst.rstrip("/") + "/"
+                d = next((d for _, d in _dest_pairs([name], raw, raw, P, state)), None)
+            out.append(_op("file_copy", [d], [P(s)] if s in local else [s], unresolved=[] if d else [dst], note=verb))
+    if drop:
+        out += [_op("file_delete", [P(s)], unresolved=[] if P(s) else [s], note="%s removes the source after the transfer" % verb) for s in local]
+    return out
+
+
+def _curl_uploads(args, P):
+    """Files that curl sends: -T FILE, -F name=@FILE, -d @FILE and their long forms."""
+    files, k = [], 0
+    while k < len(args):
+        a, v = args[k], args[k + 1] if k + 1 < len(args) else ""
+        if a.startswith("--") and "=" in a:
+            a, v = a.split("=", 1)
+        elif re.match(r"-[TFd].", a):
+            a, v = a[:2], a[2:]
+        elif a in ("-T", "--upload-file", "-F", "--form", "-d", "--data", "--data-binary", "--data-raw", "--data-urlencode", "--data-ascii"):
+            k += 1
+        if a in ("-T", "--upload-file"):
+            files.append(v)
+        elif a in ("-F", "--form"):
+            m = re.match(r"[^=]*=[@<]\"?([^;\"]+)", v)
+            files += [m.group(1)] if m else []
+        elif a in ("-d", "--data", "--data-binary", "--data-ascii") and v.startswith("@"):
+            files.append(v[1:])
+        k += 1
+    return [_op("upload", [P(f)], unresolved=[] if P(f) else [f], note="curl upload") for f in files if f and f != "-"]
+
+
 def _find_ops(args, bad, P):
     """`find` with -delete or -exec rm. Conditions other than name, type f/d and depth are not evaluated:
     such a command names a pattern, and its matches are not claimed file by file."""
@@ -621,6 +697,10 @@ def _verb_ops(verb, args, bad, P, state):
         opts, rest = _opts_and_args(args)
         return [] if any("d" in o for o in opts) else [_op("archive", [P(a + "." + {"gzip": "gz", "bzip2": "bz2",
                 "xz": "xz"}[verb]) for a in rest], [P(a) for a in rest], note=verb)]
+    if verb in ("rsync", "scp", "rclone", "install"):
+        return _transfer_ops(verb, args, P, state)
+    if verb == "curl":
+        return _curl_uploads(args, P)
     if verb == "ditto":
         opts, rest = _opts_and_args(args)
         if len(rest) < 2 or any("x" in o.lstrip("-") for o in opts if not o.startswith("--")):
@@ -1373,6 +1453,7 @@ class Context:
         self.available = set()                 # evidence sources that were collected
         self.windows_trusted = True
         self.fse_kept_all = True
+        self.log_windows = None                # time windows of the FSEvents logs, filled on first use
 
     @property
     def user(self):
@@ -2044,6 +2125,16 @@ def _cmd_text(c):
     return m.group(2) if m else (c or "")
 
 
+def _clock(ts, a, b):
+    """Codex writes a record when the item completes; in the examined sessions both times are equal.
+    A gap of more than a minute, or an end before the start, means that one of the times is not original."""
+    if a and b and b < a:
+        return "the record says it ended (%s KST) before it started (%s KST)" % (kst_str(b), kst_str(a))
+    if ts and b and abs((ts - b).total_seconds()) > 60:
+        return "the record was written at %s KST but says it ran until %s KST" % (kst_str(ts), kst_str(b))
+    return None
+
+
 def _codex_exec(ev, ctx, source, ts, it, sid, fgn, cwd):
     g = lambda *ks: next((it[k] for k in ks if it.get(k) is not None), None)
     cmd, code, stat = _cmd_text(g("command")), g("exit_code", "exitCode"), str(g("status") or "").lower()
@@ -2063,7 +2154,7 @@ def _codex_exec(ev, ctx, source, ts, it, sid, fgn, cwd):
     st = ShellState(norm_path(g("cwd") or cwd), ctx.home)
     fam = "codex"
     ev += command_events(ts, source, cmd, st, fam, status=status, reason=reason, origin="human" if human else "agent",
-                         session=sid, foreign=fgn, t0=a or ts, t1=b or ts)
+                         session=sid, foreign=fgn, t0=a or ts, t1=b or ts, clock=_clock(ts, a, b))
     if status != "executed" and not human:
         ev.append(Event(ts, "agent", source, "proposal", _snippet(cmd), "command without a successful result", fam,
                         status="proposed", command=cmd, session=sid, foreign=fgn))
@@ -2086,7 +2177,8 @@ def _codex_change(ev, ctx, source, ts, it, sid, fgn, cwd):
         ev.append(Event(ts, "agent", source, act, ch.get("path") or "", "fileChange:%s" % kind.get("type"), "codex",
                         paths=[full] if full else [], unresolved=[] if full else [str(ch.get("path"))],
                         links=[(full, new)] if full and new else [], status=status, reason=stat or "no status recorded",
-                        origin="agent", session=sid, foreign=fgn, t0=ts, t1=ts))
+                        origin="agent", session=sid, foreign=fgn, t0=ts, t1=ts,
+                        clock=_clock(ts, to_utc(it.get("started_at_ms")), to_utc(it.get("completed_at_ms")))))
 
 
 def c_codex(dbs, files, rep, ctx, tmp):
@@ -2894,6 +2986,45 @@ def finalize_context(ctx, events, sources):
     ctx.deleted = session_deletion_signs(ctx, events)
 
 
+def created_later(ctx, es, e):
+    """True when FSEvents show that a file matching the pattern of command e did not exist yet, or was not removed by it.
+    Only decided when the logs cover the time of the command."""
+    if not e.ts:
+        return False
+    if ctx.log_windows is None:
+        ctx.log_windows = {(x.t0, x.t1) for xs in ctx.fse.values() for x in xs if x.t0 and x.t1}
+    if not any(a <= e.ts <= b for a, b in ctx.log_windows):
+        return False
+    first = es[0]
+    if not first.t0 or not first.t1 or first.t1 < e.ts or not {"created", "cloned", "folder_created"} & set(first.flags):
+        return False
+    return first.t0 > e.ts or (e.action in ("file_delete", "secure_delete", "trash_empty") and "removed" not in first.flags)
+
+
+def edited_sources(events):
+    """{(session, path): [(position, event)]} of content changes made by agents."""
+    out = {}
+    for i, e in enumerate(events):
+        if e.action == "content_modify" and e.layer == "agent" and e.origin == "agent" and e.status == "executed" and not e.foreign:
+            for p in e.paths:
+                out.setdefault((e.session, p), []).append((i, e))
+    return out
+
+
+def refused_turns(events):
+    """{(agent, session): [(start, end)]} of user turns in which the model itself declined."""
+    out, turns = {}, {}
+    for e in events:
+        if e.layer == "agent" and e.ts and e.action in ("user_message", "refusal"):
+            turns.setdefault((e.actor_family, e.session), []).append(e)
+    for k, es in turns.items():
+        es.sort(key=lambda e: e.ts)
+        asks = [e.ts for e in es if e.action == "user_message"]
+        out[k] = [(max((t for t in asks if t <= e.ts), default=None), min((t for t in asks if t > e.ts), default=None))
+                  for e in es if e.action == "refusal"]
+    return out
+
+
 def attribute(events, ctx):
     """Build one finding per (path, action, event window) and judge it."""
     claims, office, sfl, proposals, unresolved_agent = {}, {}, {}, [], []
@@ -2924,7 +3055,7 @@ def attribute(events, ctx):
             if is_glob(p) and not e.only_if:
                 need = {"f": "is_file", "d": "is_dir"}.get(e.file_type)
                 hits = [q for q, es in ctx.fse.items() if fnmatch.fnmatchcase(q, p) and not _TEMPISH.search(q)
-                        and (need is None or any(need in x.flags for x in es))] or [p]
+                        and (need is None or any(need in x.flags for x in es)) and not created_later(ctx, es, e)] or [p]
             for q in hits:
                 claims.setdefault((q, e.action), []).append(e)
 
@@ -3009,7 +3140,9 @@ def attribute(events, ctx):
     una = {"fsevents", "shell_history", "office_bookmark", "knowledgeC", "trash_origin", "tcc"} - ctx.available
     missing_stores = ["%s was used on this host (%s) but its session store was not collected" % (ACTOR_LABEL[a], why)
                       for a, why in sorted(ctx.presence.items()) if a not in ctx.collected]
-    units = [x for u in units for x in split_by_agent(u)]
+    units = [y for u in units for x in split_by_agent(u) for y in split_by_run(x)]
+    ctx.edits, ctx.refused = edited_sources(events), refused_turns(events)
+    ctx.position = {id(e): i for i, e in enumerate(events)}
     findings, shared = [], {}
     for u in units:
         if u["g"]:
@@ -3031,6 +3164,21 @@ def split_by_agent(u):
     if len(fams) < 2 or any(c.layer != "agent" or c.origin != "agent" for c in u["claims"]):
         return [u]
     return [dict(u, claims=[c for c in u["claims"] if (c.actor_family or "") == f]) for f in fams]
+
+
+def split_by_run(u):
+    """Without a matching log window, runs in different sessions or more than an hour apart are separate findings.
+    Units that hold user records or a Trash origin stay whole, for the same reason as in split_by_agent."""
+    if u["g"] or u["origin"] or len(u["claims"]) < 2 or any(c.layer != "agent" or c.origin != "agent" or not c.ts for c in u["claims"]):
+        return [u]
+    runs = []
+    for c in sorted(u["claims"], key=lambda c: (c.ts, c.session or "")):
+        last = next((r for r in reversed(runs) if r[-1].session == c.session), None)
+        if last and (c.ts - last[-1].ts).total_seconds() <= 3600:
+            last.append(c)
+        else:
+            runs.append([c])
+    return [dict(u, claims=r) for r in runs]
 
 
 def uncollected_session_activity(ctx):
@@ -3172,6 +3320,19 @@ def _judge_unit(u, ctx, office, sfl, proposals, unresolved_agent, agent_paths, u
     mixed = window_company(u, ctx)
     if mixed:
         notes.append("WARNING mixed window: %s. FSEvents give no separate times, so they do not show which actor made this change" % "; ".join(mixed))
+    clocks = list(dict.fromkeys(c.clock for c in cs if c.clock))
+    if clocks:
+        notes.append("WARNING time mismatch: %s. The time used for this finding may have been altered" % "; ".join(clocks))
+    edited = []
+    if action == "file_copy":
+        for c in ex:
+            for s in c.inputs:
+                edited += [e for i, e in ctx.edits.get((c.session, s), []) if i < ctx.position.get(id(c), -1) and (not e.ts or not c.ts or e.ts <= c.ts)]
+    if edited:
+        notes.append("the copied file was edited earlier in the same session (%s), so this copy also carried changed content to this path"
+                     % desc(edited[-1]))
+    if action == "upload":
+        notes.append("sending a file only reads it, which FSEvents do not record; arrival at the other host is not established")
     cond = next((c.only_if for c in cs if c.only_if), None)
     if cond:
         notes.append("`find` removes only files that meet its conditions (%s); the matching files are not recorded" % cond)
@@ -3189,11 +3350,14 @@ def _judge_unit(u, ctx, office, sfl, proposals, unresolved_agent, agent_paths, u
     iso = lambda t: t.isoformat() if t else None
     ts = max((c.ts for c in cs if c.ts), default=None)
     r.update({"path": path, "linked_paths": others, "renames": [list(l) for l in links], "action": action,
-              "action_label": ACTION_LABEL[action], "time": iso(ts), "time_kst": kst_str(ts),
+              "action_label": ACTION_LABEL[action] + (" (edited content)" if edited else ""), "time": iso(ts), "time_kst": kst_str(ts),
               "window": [iso(g["t0"]), iso(g["t1"])] if g else [None, None], "window_kst": window if g else "",
               "inputs": sorted({i for c in cs for i in c.inputs}), "commands": list(dict.fromkeys(c.target for c in cs)),
               "final_state": state, "auxiliary": aux, "notes": notes, "mixed_window": mixed, "ruleset": RULESET,
-              "refusal_present": any(c.reason and c.reason.startswith("blocked") for c in at)})
+              "content_changed_by_copy": bool(edited), "time_mismatch": clocks,
+              "execution_blocked": any(c.reason and c.reason.startswith("blocked") for c in at),
+              "refusal_present": any(c.ts and (a is None or a <= c.ts) and (b is None or c.ts < b)
+                                     for c in ag for a, b in ctx.refused.get((c.actor_family, c.session), ()))})
     return r
 
 
@@ -4133,6 +4297,8 @@ def _run(a):
         if r["verdict"] != "HOLD":
             print("   %-32s %-10s %-16s %s" % (r["label"], ",".join(r["rules"]), r["action_label"], r["path"]))
             print("      written by: %s · executed by: %s · final state: %s" % (r["author"], r["executor"], r["final_state"]))
+            if r["time_mismatch"]:
+                print("      WARNING time mismatch: %s" % "; ".join(r["time_mismatch"]))
             if r["mixed_window"]:
                 print("      WARNING mixed window: %s" % "; ".join(r["mixed_window"]))
     n = {}

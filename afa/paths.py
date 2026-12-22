@@ -67,12 +67,13 @@ class Event:
     """One record. status: executed | attempt | unknown | proposed | observed."""
     __slots__ = ("ts", "t0", "t1", "layer", "source", "action", "target", "detail", "actor_family", "paths",
                  "inputs", "links", "status", "origin", "reason", "session", "foreign", "unresolved",
-                 "path_basis", "command", "node", "flags", "eid", "count", "only_if", "file_type")
+                 "path_basis", "command", "node", "flags", "eid", "count", "only_if", "file_type", "clock")
 
     def __init__(self, ts, layer, source, action, target="", detail="", actor_family=None, **kw):
         self.ts, self.layer, self.source, self.action = ts, layer, source, action
         self.target, self.detail, self.actor_family = target, detail, actor_family
         self.only_if = self.file_type = None    # `find` conditions that were not evaluated; f or d
+        self.clock = None                       # disagreement between two times of the same record
         self.t0 = self.t1 = self.reason = self.session = self.origin = self.node = self.eid = None
         self.paths, self.inputs, self.links, self.unresolved, self.flags = [], [], [], [], ()
         self.status, self.path_basis, self.command, self.foreign, self.count = "observed", "explicit", "", False, 1
@@ -86,4 +87,4 @@ class Event:
                 "detail": self.detail, "actor_family": self.actor_family, "origin": self.origin,
                 "status": self.status, "reason": self.reason, "paths": self.paths, "inputs": self.inputs,
                 "links": self.links, "unresolved": self.unresolved, "path_basis": self.path_basis,
-                "session": self.session, "foreign_host": self.foreign, "flags": list(self.flags)}
+                "session": self.session, "clock_mismatch": self.clock, "foreign_host": self.foreign, "flags": list(self.flags)}

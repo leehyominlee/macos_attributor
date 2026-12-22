@@ -3,7 +3,7 @@ from __future__ import annotations
 import re
 from datetime import datetime, timedelta, timezone
 
-VERSION = "3.4"
+VERSION = "3.5"
 KST = 9 * 3600
 DISPLAY_TZ = timezone(timedelta(seconds=KST))
 
@@ -16,7 +16,7 @@ ACTION_LABEL = {
     "file_delete": "Delete", "trash": "Move to Trash", "trash_empty": "Delete from Trash",
     "timestamp_change": "Timestamp change", "secure_delete": "Secure delete",
     "mru_wipe": "Recent-list wipe", "archive": "Archive", "file_move": "Move/rename",
-    "file_copy": "Copy", "content_modify": "Content change", "create": "Create",
+    "file_copy": "Copy", "upload": "Upload/send", "content_modify": "Content change", "create": "Create",
     "volume_op": "Volume operation", "tool_call": "Tool call", "refusal": "Refusal",
     "user_message": "User instruction", "shell_cmd": "Shell command", "app_focus": "App focus",
     "model_message": "Model response", "mru_touch": "Recent-list entry", "proposal": "Command proposed",
@@ -24,7 +24,7 @@ ACTION_LABEL = {
 }
 # Actions that produce an attribution finding.
 AF_ACTIONS = {"file_delete", "trash", "trash_empty", "timestamp_change", "secure_delete", "mru_wipe",
-              "archive", "file_move", "file_copy", "content_modify", "create", "volume_op"}
+              "archive", "file_move", "file_copy", "content_modify", "create", "volume_op", "upload"}
 
 DOC_EXT = {"docx", "doc", "xlsx", "xlsm", "xls", "pptx", "ppt", "pdf", "txt", "csv", "tsv", "rtf", "md",
            "key", "numbers", "pages", "hwp", "hwpx", "json", "xml", "html", "eml", "sqlite", "db", "log"}

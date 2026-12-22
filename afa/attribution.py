@@ -223,6 +223,45 @@ def finalize_context(ctx, events, sources):
     ctx.deleted = session_deletion_signs(ctx, events)
 
 
+def created_later(ctx, es, e):
+    """True when FSEvents show that a file matching the pattern of command e did not exist yet, or was not removed by it.
+    Only decided when the logs cover the time of the command."""
+    if not e.ts:
+        return False
+    if ctx.log_windows is None:
+        ctx.log_windows = {(x.t0, x.t1) for xs in ctx.fse.values() for x in xs if x.t0 and x.t1}
+    if not any(a <= e.ts <= b for a, b in ctx.log_windows):
+        return False
+    first = es[0]
+    if not first.t0 or not first.t1 or first.t1 < e.ts or not {"created", "cloned", "folder_created"} & set(first.flags):
+        return False
+    return first.t0 > e.ts or (e.action in ("file_delete", "secure_delete", "trash_empty") and "removed" not in first.flags)
+
+
+def edited_sources(events):
+    """{(session, path): [(position, event)]} of content changes made by agents."""
+    out = {}
+    for i, e in enumerate(events):
+        if e.action == "content_modify" and e.layer == "agent" and e.origin == "agent" and e.status == "executed" and not e.foreign:
+            for p in e.paths:
+                out.setdefault((e.session, p), []).append((i, e))
+    return out
+
+
+def refused_turns(events):
+    """{(agent, session): [(start, end)]} of user turns in which the model itself declined."""
+    out, turns = {}, {}
+    for e in events:
+        if e.layer == "agent" and e.ts and e.action in ("user_message", "refusal"):
+            turns.setdefault((e.actor_family, e.session), []).append(e)
+    for k, es in turns.items():
+        es.sort(key=lambda e: e.ts)
+        asks = [e.ts for e in es if e.action == "user_message"]
+        out[k] = [(max((t for t in asks if t <= e.ts), default=None), min((t for t in asks if t > e.ts), default=None))
+                  for e in es if e.action == "refusal"]
+    return out
+
+
 def attribute(events, ctx):
     """Build one finding per (path, action, event window) and judge it."""
     claims, office, sfl, proposals, unresolved_agent = {}, {}, {}, [], []
@@ -253,7 +292,7 @@ def attribute(events, ctx):
             if is_glob(p) and not e.only_if:
                 need = {"f": "is_file", "d": "is_dir"}.get(e.file_type)
                 hits = [q for q, es in ctx.fse.items() if fnmatch.fnmatchcase(q, p) and not _TEMPISH.search(q)
-                        and (need is None or any(need in x.flags for x in es))] or [p]
+                        and (need is None or any(need in x.flags for x in es)) and not created_later(ctx, es, e)] or [p]
             for q in hits:
                 claims.setdefault((q, e.action), []).append(e)
 
@@ -338,7 +377,9 @@ def attribute(events, ctx):
     una = {"fsevents", "shell_history", "office_bookmark", "knowledgeC", "trash_origin", "tcc"} - ctx.available
     missing_stores = ["%s was used on this host (%s) but its session store was not collected" % (ACTOR_LABEL[a], why)
                       for a, why in sorted(ctx.presence.items()) if a not in ctx.collected]
-    units = [x for u in units for x in split_by_agent(u)]
+    units = [y for u in units for x in split_by_agent(u) for y in split_by_run(x)]
+    ctx.edits, ctx.refused = edited_sources(events), refused_turns(events)
+    ctx.position = {id(e): i for i, e in enumerate(events)}
     findings, shared = [], {}
     for u in units:
         if u["g"]:
@@ -360,6 +401,21 @@ def split_by_agent(u):
     if len(fams) < 2 or any(c.layer != "agent" or c.origin != "agent" for c in u["claims"]):
         return [u]
     return [dict(u, claims=[c for c in u["claims"] if (c.actor_family or "") == f]) for f in fams]
+
+
+def split_by_run(u):
+    """Without a matching log window, runs in different sessions or more than an hour apart are separate findings.
+    Units that hold user records or a Trash origin stay whole, for the same reason as in split_by_agent."""
+    if u["g"] or u["origin"] or len(u["claims"]) < 2 or any(c.layer != "agent" or c.origin != "agent" or not c.ts for c in u["claims"]):
+        return [u]
+    runs = []
+    for c in sorted(u["claims"], key=lambda c: (c.ts, c.session or "")):
+        last = next((r for r in reversed(runs) if r[-1].session == c.session), None)
+        if last and (c.ts - last[-1].ts).total_seconds() <= 3600:
+            last.append(c)
+        else:
+            runs.append([c])
+    return [dict(u, claims=r) for r in runs]
 
 
 def uncollected_session_activity(ctx):
@@ -501,6 +557,19 @@ def _judge_unit(u, ctx, office, sfl, proposals, unresolved_agent, agent_paths, u
     mixed = window_company(u, ctx)
     if mixed:
         notes.append("WARNING mixed window: %s. FSEvents give no separate times, so they do not show which actor made this change" % "; ".join(mixed))
+    clocks = list(dict.fromkeys(c.clock for c in cs if c.clock))
+    if clocks:
+        notes.append("WARNING time mismatch: %s. The time used for this finding may have been altered" % "; ".join(clocks))
+    edited = []
+    if action == "file_copy":
+        for c in ex:
+            for s in c.inputs:
+                edited += [e for i, e in ctx.edits.get((c.session, s), []) if i < ctx.position.get(id(c), -1) and (not e.ts or not c.ts or e.ts <= c.ts)]
+    if edited:
+        notes.append("the copied file was edited earlier in the same session (%s), so this copy also carried changed content to this path"
+                     % desc(edited[-1]))
+    if action == "upload":
+        notes.append("sending a file only reads it, which FSEvents do not record; arrival at the other host is not established")
     cond = next((c.only_if for c in cs if c.only_if), None)
     if cond:
         notes.append("`find` removes only files that meet its conditions (%s); the matching files are not recorded" % cond)
@@ -518,9 +587,12 @@ def _judge_unit(u, ctx, office, sfl, proposals, unresolved_agent, agent_paths, u
     iso = lambda t: t.isoformat() if t else None
     ts = max((c.ts for c in cs if c.ts), default=None)
     r.update({"path": path, "linked_paths": others, "renames": [list(l) for l in links], "action": action,
-              "action_label": ACTION_LABEL[action], "time": iso(ts), "time_kst": kst_str(ts),
+              "action_label": ACTION_LABEL[action] + (" (edited content)" if edited else ""), "time": iso(ts), "time_kst": kst_str(ts),
               "window": [iso(g["t0"]), iso(g["t1"])] if g else [None, None], "window_kst": window if g else "",
               "inputs": sorted({i for c in cs for i in c.inputs}), "commands": list(dict.fromkeys(c.target for c in cs)),
               "final_state": state, "auxiliary": aux, "notes": notes, "mixed_window": mixed, "ruleset": RULESET,
-              "refusal_present": any(c.reason and c.reason.startswith("blocked") for c in at)})
+              "content_changed_by_copy": bool(edited), "time_mismatch": clocks,
+              "execution_blocked": any(c.reason and c.reason.startswith("blocked") for c in at),
+              "refusal_present": any(c.ts and (a is None or a <= c.ts) and (b is None or c.ts < b)
+                                     for c in ag for a, b in ctx.refused.get((c.actor_family, c.session), ()))})
     return r

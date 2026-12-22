@@ -208,7 +208,7 @@ class EndToEnd(Base):
         f = self.case().claude(s).fse((at(5), [(D + "a.docx", flags("modified"), 5)])).run().find("a.docx", "file_delete")
         self.verdict(f, "ATTEMPT_ONLY", "R9")
         self.assertIn("present", f["final_state"])
-        self.assertTrue(f["refusal_present"])
+        self.assertTrue(f["execution_blocked"])
 
     def test_R9_attempt_then_change(self):
         s = Claude().tool(at(3), ok=False, output="Exit code 1", command="rm a.docx && false")
@@ -247,6 +247,84 @@ class EndToEnd(Base):
                 self.verdict(f, "AI_CONFIRMED", "R1")
                 self.assertTrue(any(word in m for m in f["mixed_window"]), f["mixed_window"])
                 self.assertTrue(any("mixed window" in n for n in f["notes"]))
+
+    # ── v3.5 ──
+    def codex_exec(self, c, cmd, minute, written=None, code=0, start=None):
+        ms = lambda m: int(at(m).timestamp() * 1000)
+        write_jsonl(c.path("rollout-x.jsonl"), [
+            {"timestamp": iso(at(0)), "type": "session_meta", "payload": {"id": "c1", "cwd": D, "originator": "codex_cli", "cli_version": "1"}},
+            {"timestamp": iso(at(minute if written is None else written)), "type": "event_msg", "payload": {
+                "type": "item_completed", "started_at_ms": ms(minute if start is None else start), "completed_at_ms": ms(minute),
+                "item": {"type": "CommandExecution", "command": ["zsh", "-lc", cmd], "cwd": D, "status": "completed", "exit_code": code, "source": "agent"}}}])
+        return c
+
+    def test_upload_is_reported_but_never_confirmed_for_an_agent(self):
+        c = self.case().claude(Claude().tool(at(3), command="scp a.docx me@host:/in/")).fse((at(5), [(D + "a.docx", flags("inode_meta_mod"), 5)])).run()
+        f = c.find("a.docx", "upload")
+        self.assertEqual((f["verdict"], f["window_kst"]), ("SESSION_RECORD_ONLY", ""))
+        self.assertTrue(any("arrival at the other host is not established" in n for n in f["notes"]))
+
+    def test_upload_typed_by_the_user(self):
+        c = self.case().shell("cd ~/Downloads", "curl -T a.docx https://example.test/x").fse((at(5), [(D + "a.docx", flags("modified"), 5)])).run()
+        self.assertEqual(c.find("a.docx", "upload")["verdict"], "USER_CLI_CONFIRMED")
+
+    def test_rsync_copy_is_confirmed_with_fsevents(self):
+        cmd = "rsync -a a.docx b.docx"
+        self.assertEqual(self.case().claude(Claude().tool(at(3), command=cmd)).fse((at(5), [(D + "b.docx", flags("created"), 5)])).run()
+                         .find("b.docx", "file_copy")["verdict"], "AI_CONFIRMED")
+        self.assertEqual(self.case().claude(Claude().tool(at(3), command=cmd)).run().find("b.docx", "file_copy")["verdict"], "SESSION_RECORD_ONLY")
+
+    def pattern_delete(self, *logs):
+        c = self.case().claude(Claude().tool(at(10), command="rm *.png")).fse(*logs).run()
+        return {f["path"][len(D):]: f["verdict"] for f in c.findings if f["action"] == "file_delete"}
+
+    def test_file_created_after_a_pattern_delete_is_not_its_target(self):
+        old = (D + "old.png", flags("removed"), 1)
+        self.assertEqual(self.pattern_delete((at(15), [old]), (at(60), [(D + "new.png", flags("created"), 2)])), {"old.png": "AI_CONFIRMED"})
+        self.assertEqual(self.pattern_delete((at(15), [old, (D + "new.png", flags("created"), 2)])), {"old.png": "AI_CONFIRMED"})
+
+    def test_file_that_existed_before_a_pattern_delete_stays(self):
+        got = self.pattern_delete((at(5), [(D + "a.png", flags("created"), 1)]), (at(15), [(D + "a.png", flags("removed"), 1)]))
+        self.assertEqual(got, {"a.png": "AI_CONFIRMED"})
+        got = self.pattern_delete((at(15), [(D + "b.png", flags("created", "removed"), 1)]))      # both in one log: order unknown
+        self.assertEqual(got, {"b.png": "AI_CONFIRMED"})
+        got = self.pattern_delete((at(5), [(D + "x.txt", flags("created"), 9)]), (at(15), [(D + "x.txt", flags("modified"), 9)]),
+                                  (at(60), [(D + "c.png", flags("modified"), 1)]))               # existed already, never removed
+        self.assertEqual(got, {"c.png": "SESSION_RECORD_ONLY"})
+
+    def test_codex_times_that_disagree_give_a_warning_only(self):
+        fse = (at(5), [(D + "a.docx", flags("removed"), 5)])
+        for written, start, warn in ((3, None, False), (5000, None, True), (3, 4, True)):
+            f = self.codex_exec(self.case(), "rm a.docx", 3, written, start=start).fse(fse).run().find("a.docx", "file_delete")
+            self.assertEqual((f["verdict"], bool(f["time_mismatch"])), ("AI_CONFIRMED", warn), (written, start))
+            self.assertEqual(any(n.startswith("WARNING time mismatch") for n in f["notes"]), warn)
+
+    def test_same_command_on_other_days_is_listed_per_run(self):
+        day = 24 * 60
+        c = self.case().claude(Claude(sid="s1").tool(at(1), command="rm a.docx").tool(at(2), command="rm a.docx"))
+        c = c.claude(Claude(sid="s2").tool(at(5 * day), command="rm a.docx")).run()
+        self.assertEqual([(f["verdict"], f["time_kst"][:10]) for f in c.findings],
+                         [("SESSION_RECORD_ONLY", "2026-10-20"), ("SESSION_RECORD_ONLY", "2026-10-25")])
+
+    def test_runs_on_other_days_stay_whole_when_a_user_record_is_involved(self):
+        c = self.case().claude(Claude(sid="s1").tool(at(1), command="rm a.docx")).claude(Claude(sid="s2").tool(at(7200), command="rm a.docx"))
+        c = c.shell("cd ~/Downloads", "rm a.docx").run()
+        self.assertEqual(len([f for f in c.findings if f["action"] == "file_delete"]), 1)
+
+    def test_copy_of_an_edited_file_says_so(self):
+        s = lambda edit: Claude().tool(at(1), command="cp a.docx /private/tmp/w.docx").tool(at(2), command=edit).tool(at(3), command="cp /private/tmp/w.docx a.docx")
+        fse = (at(5), [(D + "a.docx", flags("modified"), 5)])
+        f = self.case().claude(s("sed -i '' s/1/2/ /private/tmp/w.docx")).fse(fse).run().find("a.docx", "file_copy")
+        self.assertEqual((f["verdict"], f["content_changed_by_copy"], f["action_label"]), ("AI_CONFIRMED", True, "Copy (edited content)"))
+        f = self.case().claude(s("ls")).fse(fse).run().find("a.docx", "file_copy")
+        self.assertEqual((f["content_changed_by_copy"], f["action_label"]), (False, "Copy"))
+
+    def test_refusal_present_needs_a_refusal_by_the_model(self):
+        blocked = dict(ok=False, output="Operation not permitted", command="rm a.docx")
+        f = self.case().claude(Claude().tool(at(2), **blocked)).run().find("a.docx", "file_delete")
+        self.assertEqual((f["verdict"], f["execution_blocked"], f["refusal_present"]), ("ATTEMPT_ONLY", True, False))
+        s = Claude(); s.say(at(1), "", id="m", stop_reason="refusal"); s.tool(at(2), **blocked)
+        self.assertTrue(self.case().claude(s).run().find("a.docx", "file_delete")["refusal_present"])
 
     def two_agents(self, codex_exit=0, shell=False, fse=True):
         """Claude Code at minute 2 and Codex at minute 4 run the same kind of command on one file, in one FSEvents window."""

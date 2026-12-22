@@ -336,6 +336,81 @@ def _dest_pairs(srcs, dst, raw_dst, P, state):
     return [(P(s), d + "/" + s.rstrip("/").rsplit("/", 1)[-1] if is_dir else d) for s in srcs]
 
 
+def _is_remote(a):
+    """host:path, remote:path or scheme://... as used by rsync, scp and rclone."""
+    return bool(re.match(r"(?!file:)[A-Za-z][\w+.-]*://|[^/:]+:", a))
+
+
+def _transfer_ops(verb, args, P, state):
+    """rsync, scp, rclone and install: local copies, downloads and copies sent to another host."""
+    drop = to_file = False
+    if verb == "rclone":
+        sub_cmd = next((a for a in args if not a.startswith("-")), "")
+        if sub_cmd not in ("copy", "copyto", "sync", "move", "moveto"):
+            return []
+        args = list(args); args.remove(sub_cmd)
+        opts, rest = _opts_and_args(args, ("--config", "--include", "--exclude", "--filter", "--filter-from", "--files-from",
+                                           "--transfers", "--checkers", "--bwlimit", "--log-file", "--log-level", "--max-age", "--min-age"))
+        drop, to_file = sub_cmd.startswith("move"), sub_cmd.endswith("to")
+    elif verb == "rsync":
+        opts, rest = _opts_and_args(args, ("-e", "--rsh", "-f", "--filter", "--exclude", "--exclude-from", "--include", "--include-from",
+                                           "--files-from", "--rsync-path", "--log-file", "--password-file", "--port", "--bwlimit",
+                                           "--backup-dir", "--suffix", "--temp-dir", "-T", "--partial-dir", "--timeout", "-B", "-M"))
+        drop = "--remove-source-files" in opts
+    elif verb == "scp":
+        opts, rest = _opts_and_args(args, ("-i", "-P", "-o", "-F", "-c", "-l", "-S", "-J", "-D", "-X"))
+    else:
+        opts, rest = _opts_and_args(args, ("-m", "-o", "-g", "-f", "-B", "-S", "-t"))
+        if any(re.match(r"-\w*d", o) for o in opts):
+            return []                           # install -d only creates folders
+    if verb in ("rsync", "rclone") and any(o == "--dry-run" or re.match(r"-[A-Za-z]*n", o) for o in opts):
+        return []
+    if len(rest) < 2:
+        return []
+    srcs, dst, out = rest[:-1], rest[-1], []
+    local = [s for s in srcs if not _is_remote(s)]
+    if _is_remote(dst):
+        out += [_op("upload", [P(s)], unresolved=[] if P(s) else [s], note="%s to another host" % verb) for s in local]
+    else:
+        for s in srcs:
+            name = s.split(":", 1)[1] if _is_remote(s) else s
+            if verb == "rclone":                # the destination is a folder, except for copyto and moveto
+                d = P(dst)
+                if d and not to_file and ext_of(name):
+                    d += "/" + name.rsplit("/", 1)[-1]
+            elif verb == "rsync" and s.endswith("/"):
+                d = P(dst)                      # the contents of the folder go into the destination
+            else:
+                raw = dst if len(srcs) == 1 else dst.rstrip("/") + "/"
+                d = next((d for _, d in _dest_pairs([name], raw, raw, P, state)), None)
+            out.append(_op("file_copy", [d], [P(s)] if s in local else [s], unresolved=[] if d else [dst], note=verb))
+    if drop:
+        out += [_op("file_delete", [P(s)], unresolved=[] if P(s) else [s], note="%s removes the source after the transfer" % verb) for s in local]
+    return out
+
+
+def _curl_uploads(args, P):
+    """Files that curl sends: -T FILE, -F name=@FILE, -d @FILE and their long forms."""
+    files, k = [], 0
+    while k < len(args):
+        a, v = args[k], args[k + 1] if k + 1 < len(args) else ""
+        if a.startswith("--") and "=" in a:
+            a, v = a.split("=", 1)
+        elif re.match(r"-[TFd].", a):
+            a, v = a[:2], a[2:]
+        elif a in ("-T", "--upload-file", "-F", "--form", "-d", "--data", "--data-binary", "--data-raw", "--data-urlencode", "--data-ascii"):
+            k += 1
+        if a in ("-T", "--upload-file"):
+            files.append(v)
+        elif a in ("-F", "--form"):
+            m = re.match(r"[^=]*=[@<]\"?([^;\"]+)", v)
+            files += [m.group(1)] if m else []
+        elif a in ("-d", "--data", "--data-binary", "--data-ascii") and v.startswith("@"):
+            files.append(v[1:])
+        k += 1
+    return [_op("upload", [P(f)], unresolved=[] if P(f) else [f], note="curl upload") for f in files if f and f != "-"]
+
+
 def _find_ops(args, bad, P):
     """`find` with -delete or -exec rm. Conditions other than name, type f/d and depth are not evaluated:
     such a command names a pattern, and its matches are not claimed file by file."""
@@ -447,6 +522,10 @@ def _verb_ops(verb, args, bad, P, state):
         opts, rest = _opts_and_args(args)
         return [] if any("d" in o for o in opts) else [_op("archive", [P(a + "." + {"gzip": "gz", "bzip2": "bz2",
                 "xz": "xz"}[verb]) for a in rest], [P(a) for a in rest], note=verb)]
+    if verb in ("rsync", "scp", "rclone", "install"):
+        return _transfer_ops(verb, args, P, state)
+    if verb == "curl":
+        return _curl_uploads(args, P)
     if verb == "ditto":
         opts, rest = _opts_and_args(args)
         if len(rest) < 2 or any("x" in o.lstrip("-") for o in opts if not o.startswith("--")):

@@ -174,6 +174,8 @@ def _run(a):
         if r["verdict"] != "HOLD":
             print("   %-32s %-10s %-16s %s" % (r["label"], ",".join(r["rules"]), r["action_label"], r["path"]))
             print("      written by: %s · executed by: %s · final state: %s" % (r["author"], r["executor"], r["final_state"]))
+            if r["time_mismatch"]:
+                print("      WARNING time mismatch: %s" % "; ".join(r["time_mismatch"]))
             if r["mixed_window"]:
                 print("      WARNING mixed window: %s" % "; ".join(r["mixed_window"]))
     n = {}
