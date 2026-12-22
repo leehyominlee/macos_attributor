@@ -23,22 +23,22 @@ class Base(unittest.TestCase):
 class AllCombinations(unittest.TestCase):
     """Every combination of evidence, checked against the written rules rather than against the code."""
     KEYS = ["agent_exec", "agent_fse", "agent_unknown", "agent_attempt", "shell_cmd", "shell_fse", "office", "gui_focus", "trash_origin",
-            "fse", "proposal", "human_exec", "agent_record", "session_deleted", "cli_ambiguous"]
+            "fse", "proposal", "human_exec", "human_fse", "agent_record", "session_deleted", "cli_ambiguous"]
 
     def test_verdicts_follow_the_written_rules(self):
         import itertools
         for bits in itertools.product((0, 1), repeat=len(self.KEYS)):
             h = dict(zip(self.KEYS, bits))
             agent = h["agent_exec"] or h["agent_unknown"] or h["agent_attempt"]
-            if (h["agent_fse"] and not h["agent_exec"]) or (h["shell_fse"] and not h["shell_cmd"]) or (agent and not h["agent_record"]) \
-                    or ((h["agent_fse"] or h["shell_fse"]) and not h["fse"]):
+            if (h["agent_fse"] and not h["agent_exec"]) or (h["shell_fse"] and not h["shell_cmd"]) or (h["human_fse"] and not h["human_exec"]) or (agent and not h["agent_record"]) \
+                    or ((h["agent_fse"] or h["shell_fse"] or h["human_fse"]) and not h["fse"]):
                 continue                        # cannot occur
             r = afa.judge(dict({k: ["x"] for k in self.KEYS if h[k]}, agents=["codex"] if agent else [], proposer="codex"))
             user = h["shell_cmd"] or h["human_exec"]
             must = {
                 "AI_CONFIRMED": h["agent_exec"] and h["agent_fse"] and not user,
-                "CONFLICT": h["agent_exec"] and user,
-                "AI_WRITTEN_USER_EXECUTED": h["proposal"] and h["human_exec"] and not h["agent_exec"],
+                "CONFLICT": (h["agent_exec"] or h["agent_unknown"]) and user,
+                "AI_WRITTEN_USER_EXECUTED": h["proposal"] and h["human_exec"] and h["human_fse"] and not h["agent_exec"] and not h["agent_unknown"],
             }
             for v, expected in must.items():
                 self.assertEqual(r["verdict"] == v, bool(expected), (v, h))
@@ -50,6 +50,8 @@ class AllCombinations(unittest.TestCase):
                 self.assertTrue((h["office"] or h["gui_focus"]) and (h["trash_origin"] or h["fse"]), h)
                 self.assertFalse(h["agent_record"] or h["session_deleted"] or h["cli_ambiguous"] or user, h)
             self.assertEqual(r["confirmed"], r["verdict"] in afa.CONFIRMED)
+            if r["confirmed"]:                  # no confirmation without a record outside the sessions and the history
+                self.assertTrue(h["fse"] or h["trash_origin"], h)
 
 
 class RuleEngine(unittest.TestCase):
@@ -62,8 +64,8 @@ class RuleEngine(unittest.TestCase):
         "R4 office+trash": ({"office": ["x"], "trash_origin": ["x"]}, "USER_GUI_CONFIRMED", {"office": "HOLD", "trash_origin": "HOLD"}),
         "R4 focus+fse": ({"gui_focus": ["x"], "fse": ["x"]}, "USER_GUI_CONFIRMED", {"gui_focus": "HOLD", "fse": "HOLD"}),
         "R4 focus+trash": ({"gui_focus": ["x"], "trash_origin": ["x"]}, "USER_GUI_CONFIRMED", {"gui_focus": "HOLD", "trash_origin": "HOLD"}),
-        "R5": ({"proposal": ["x"], "human_exec": ["x"], "proposer": "claude-code"}, "AI_WRITTEN_USER_EXECUTED",
-               {"proposal": "HOLD", "human_exec": "HOLD"}),
+        "R5": ({"proposal": ["x"], "human_exec": ["x"], "human_fse": ["x"], "fse": ["x"], "proposer": "claude-code"}, "AI_WRITTEN_USER_EXECUTED",
+               {"proposal": "HOLD", "human_exec": "HOLD", "human_fse": "SESSION_RECORD_ONLY"}),
     }
 
     def test_full_and_leave_one_out(self):
@@ -99,6 +101,10 @@ class RuleEngine(unittest.TestCase):
         for k in ("shell_cmd", "human_exec"):
             r = afa.judge({"agent_exec": ["x"], "agent_fse": ["x"], "agents": ["codex"], k: ["x"]})
             self.assertEqual((r["verdict"], r["rules"]), ("CONFLICT", ["R7b"]))
+            r = afa.judge({"agent_unknown": ["x"], "fse": ["x"], "agents": ["codex"], k: ["x"]})
+            self.assertEqual((r["verdict"], r["rules"]), ("CONFLICT", ["R7b"]))
+            r = afa.judge({"agent_attempt": ["x"], "fse": ["x"], "agents": ["codex"], k: ["x"]})      # a failed command does not compete
+            self.assertNotEqual(r["verdict"], "CONFLICT")
 
     def test_unknown_result_never_confirms(self):
         self.assertEqual(afa.judge({"agent_unknown": ["x"], "fse": ["x"], "agents": ["codex"]})["verdict"], "SESSION_RECORD_ONLY")
@@ -221,16 +227,41 @@ class EndToEnd(Base):
 
     def test_R5_and_removals(self):
         f = self.r5().find("a.docx")
-        self.verdict(f, "AI_WRITTEN_USER_EXECUTED", "R5")
+        self.verdict(f, "AI_WRITTEN_USER_EXECUTED", "R5a")
         self.assertEqual((f["author"], f["executor"]), ("Claude(Code)", "User"))
         self.assertEqual(self.r5(proposed=False).find("a.docx")["verdict"], "HOLD")
         self.assertEqual(self.r5(human=False).find("a.docx")["verdict"], "HOLD")
         self.assertEqual(self.r5(origin=False).find("a.docx")["verdict"], "HOLD")
+        f = self.r5(fse=False).find("a.docx")
+        self.verdict(f, "SESSION_RECORD_ONLY", "R5b")
+        self.assertEqual((f["confirmed"], f["author"], f["executor"]), (False, "Claude(Code)", "Undetermined"))
+
+    def user_shell(self, code):
+        """Codex records a command that the user ran in its terminal; the agent tried the same command before and failed."""
+        c = self.case()
+        row = lambda m, src, x: {"timestamp": iso(at(m)), "type": "event_msg", "payload": {"type": "exec_command_end", "command": ["zsh", "-lc", "rm a.docx"],
+                                 "cwd": D, "exit_code": x, "aggregated_output": "", "source": src}}
+        write_jsonl(c.path("rollout-x.jsonl"), [
+            {"timestamp": iso(at(0)), "type": "session_meta", "payload": {"id": "c1", "cwd": D, "originator": "codex_cli", "cli_version": "1"}},
+            row(2, "agent", 1), row(3, "user_shell", code)])
+        return c.fse((at(5), [REMOVED("a.docx")])).run().find("a.docx", "file_delete")
+
+    def test_R5_needs_a_user_command_that_did_not_fail(self):
+        self.verdict(self.user_shell(0), "AI_WRITTEN_USER_EXECUTED", "R5a")
+        f = self.user_shell(1)
+        self.verdict(f, "ATTEMPT_ONLY", "R9")
+        self.assertTrue(any("run by the user failed" in n for n in f["notes"]))
+
+    def test_R7b_agent_command_without_a_result_and_a_shell_command(self):
+        s = Claude().tool(at(3), command="rm a.docx")
+        s.rows = [x for x in s.rows if "tool_result" not in str(x)]             # the result was never recorded
+        c = self.case().claude(s).shell("cd ~/Downloads", "rm a.docx").fse((at(5), [REMOVED("a.docx")])).run()
+        self.verdict(c.find("a.docx", "file_delete"), "CONFLICT", "R7b")
 
     def test_R5_blocked_agent_command_run_by_user(self):
         s = Claude().tool(at(1), ok=False, output="Permission denied by user", command="rm a.docx").user_bash(at(3), "rm a.docx")
         f = self.case().claude(s).fse((at(5), [REMOVED("a.docx")])).run().find("a.docx")
-        self.verdict(f, "AI_WRITTEN_USER_EXECUTED", "R5")
+        self.verdict(f, "AI_WRITTEN_USER_EXECUTED", "R5a")
 
     def test_human_prompt_is_not_an_execution(self):
         c = self.case().claude(Claude().prompt(at(1), "rm a.docx please").tool(at(2), command="rm a.docx")).fse((at(5), [REMOVED("a.docx")])).run()

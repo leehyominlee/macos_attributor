@@ -3,7 +3,7 @@ from __future__ import annotations
 import re
 from datetime import datetime, timedelta, timezone
 
-VERSION = "3.6"
+VERSION = "3.7"
 KST = 9 * 3600
 DISPLAY_TZ = timezone(timedelta(seconds=KST))
 

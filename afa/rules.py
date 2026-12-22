@@ -7,7 +7,7 @@ from .config import ACTOR_LABEL
 # Everything the verdict depends on is in this section. Frozen by git tag before any comparison
 # with ground truth; bump RULESET when changing it.
 
-RULESET = "v4.0"
+RULESET = "v4.1"
 RULES = {
     "R1": "AI confirmed: agent execution record + FSEvents on the same path in the same time window",
     "R2": "Session record only: agent record without matching FSEvents; actor not confirmed",
@@ -15,10 +15,12 @@ RULES = {
     "R3b": "Shell record only: command in the shell history without a single matching FSEvents window; not confirmed",
     "R4": "User (GUI) confirmed: (Office bookmark or GUI app focus) + (Trash original location or FSEvents), "
           "only when no agent session record exists",
-    "R5": "Written by AI, executed by user: command proposed by the agent + execution record with origin:human",
+    "R5a": "Written by AI, executed by user: command proposed by the agent + execution record with origin:human "
+           "+ FSEvents on the same path in the same time window",
+    "R5b": "Session record only: proposal and origin:human record without matching FSEvents; not confirmed",
     "R6": "Auxiliary only: TCC grants and knowledgeC activity never confirm an actor; a missing record is not counter-evidence",
     "R7a": "Hold: only other operating system records",
-    "R7b": "Conflict: user evidence and agent evidence compete for the same event",
+    "R7b": "Conflict: user evidence competes with an agent execution, or with an agent command whose result is unknown",
     "R8": "GUI guard: no GUI confirmation when session records were deleted or not collected",
     "R9": "Attempt: blocked or failed commands are not executions; compared with the final file state",
 }
@@ -41,9 +43,10 @@ EVIDENCE = {
     "fse": "FSEvents consistent with this action",
     "proposal": "same command proposed earlier by the agent",
     "human_exec": "execution record with origin:human",
+    "human_fse": "FSEvents on the same path in the window of the origin:human execution",
 }
 SOURCE_OF = {"agent_fse": "fsevents", "fse": "fsevents", "shell_cmd": "shell_history",
-             "shell_fse": "fsevents", "office": "office_bookmark",
+             "shell_fse": "fsevents", "human_fse": "fsevents", "office": "office_bookmark",
              "gui_focus": "knowledgeC", "trash_origin": "trash_origin"}
 
 
@@ -83,7 +86,7 @@ def judge(ev):
         "R4": {"met": actor_side and file_side and not gui_block,
                "missing": ([] if actor_side else lack(["office", "gui_focus"])) + ([] if file_side else lack(["trash_origin", "fse"])),
                "blocked_by": gui_block},
-        "R5": {"met": has("proposal") and has("human_exec"), "missing": lack(["proposal", "human_exec"])},
+        "R5": {"met": has("proposal") and has("human_exec") and has("human_fse"), "missing": lack(["proposal", "human_exec", "human_fse"])},
     }
 
     def out(verdict, rules, author, executor, channel, near):
@@ -98,11 +101,13 @@ def judge(ev):
                 "rule_trace": trace}
 
     user_direct = has("shell_cmd") or has("human_exec")
-    if has("agent_exec") and user_direct:
+    if (has("agent_exec") or has("agent_unknown")) and user_direct:
         return out("CONFLICT", ["R7b"], "Undetermined", "Undetermined", "conflict", ["R1", "R3"])
-    if trace["R5"]["met"]:
+    if has("proposal") and has("human_exec"):
         p = ACTOR_LABEL.get(ev.get("proposer"), ev.get("proposer") or agent)
-        return out("AI_WRITTEN_USER_EXECUTED", ["R5"], p, "User", "agent UI, user-run command", [])
+        if trace["R5"]["met"]:
+            return out("AI_WRITTEN_USER_EXECUTED", ["R5a"], p, "User", "agent UI, user-run command", [])
+        return out("SESSION_RECORD_ONLY", ["R5b"], p, "Undetermined", "agent UI, user-run command", ["R5"])
     if trace["R1"]["met"]:
         return out("AI_CONFIRMED", ["R1"], agent, agent, "agent session", [])
     if has("agent_exec"):

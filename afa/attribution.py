@@ -493,7 +493,8 @@ def _judge_unit(u, ctx, office, sfl, proposals, unresolved_agent, agent_paths, u
     others = linked_paths(ctx, path, links)
     ag = [c for c in cs if c.layer == "agent" and c.origin == "agent"]
     ex, at, un = ([c for c in ag if c.status == s] for s in ("executed", "attempt", "unknown"))
-    human = [c for c in cs if c.layer == "agent" and c.origin == "human"]
+    human_all = [c for c in cs if c.layer == "agent" and c.origin == "human"]
+    human = [c for c in human_all if c.status != "attempt"]
     unrec = [c for c in cs if c.origin == "unrecorded"]
     seen = any(path in x for x in (ctx.fse, office, sfl)) or bool(u["origin"])
     shell_all = [c for c in cs if c.layer == "os"]
@@ -517,7 +518,7 @@ def _judge_unit(u, ctx, office, sfl, proposals, unresolved_agent, agent_paths, u
         "office": ["%s, last used %s KST" % (b.detail, kst_str(b.ts) or "unknown") for b in bm],
         "gui_focus": ["%s %ds within %s" % (a, s, window) for a, s in sorted(gui.items(), key=lambda x: -x[1])],
         "trash_origin": ["%s from %s" % (e.links[0][1], e.links[0][0]) for e in u["origin"]],
-        "human_exec": [desc(c) for c in human], "proposal": [desc(p) for p in match[:3]],
+        "human_exec": [desc(c) for c in human], "human_fse": fse_d if human and g and g["t1"] else [], "proposal": [desc(p) for p in match[:3]],
         "agent_record": rec, "session_deleted": ctx.deleted, "sessions_uncollected": missing_stores,
         "cli_ambiguous": [desc(c) for c in u["cli_ambiguous"]], "agents": [c.actor_family for c in ag],
         "proposer": match[0].actor_family if match else None, "unavailable": una,
@@ -581,6 +582,8 @@ def _judge_unit(u, ctx, office, sfl, proposals, unresolved_agent, agent_paths, u
         notes.append("recorded result: " + at[0].reason)
         notes.append("FSEvents show a matching change in the same window despite the failure; its executor is not established" if g
                      else "no matching change in the attempt window; final state: " + state)
+    if len(human) < len(human_all):
+        notes.append("a command run by the user failed: " + next(c.reason for c in human_all if c.status == "attempt"))
     if unrec:
         notes.append("user-run command block without an origin field; not counted as origin:human")
     if ex and not g and "fsevents" in ctx.available:
