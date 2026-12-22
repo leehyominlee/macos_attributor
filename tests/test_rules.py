@@ -2,7 +2,7 @@
 import copy, os, shutil, sys, tempfile, unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from fixtures import HOME, Case, Claude, afa, at, flags, iso, write_jsonl  # noqa: E402
+from fixtures import HOME, Case, Claude, afa, at, flags, iso, write_fsevents, write_jsonl, write_knowledge  # noqa: E402
 
 D = HOME + "/Downloads/"
 REMOVED = lambda n, node=5: (D + n, flags("removed"), node)
@@ -210,6 +210,60 @@ class EndToEnd(Base):
     def test_R8_store_not_collected(self):
         c = self.gui(focus=False).knowledge((at(1), at(2), "com.openai.codex")).run()
         self.assertEqual(c.find("a.docx", "trash")["verdict"], "HOLD")
+
+    def volume(self, agent=None, content=None, focus=True):
+        """A mounted home in which the user deleted x.docx in Finder. agent: whose session store lies on the disk;
+        content: None for an empty folder, "junk" for a file without a session, "session" for a readable one."""
+        root = os.path.join(self.case().dir, "vol")
+        home = root + HOME
+        L = home + "/Library/Application Support"
+        os.makedirs(L + "/Knowledge")
+        write_fsevents(root + "/.fseventsd", [(at(0), [("private/v", flags("modified"), 2)]), (at(20), [(HOME + "/Documents/x.docx", flags("removed"), 5)])])
+        app = {"codex": "com.openai.codex", "claude-chat": "com.anthropic.claudefordesktop", "antigravity": "com.google.antigravity"}.get(agent)
+        write_knowledge(L + "/Knowledge/knowledgeC.db", [(at(9), at(11), "com.apple.finder")] + ([(at(2), at(8), app)] if focus and app else []))
+        store = {"codex": home + "/.codex/sessions/rollout-1.jsonl", "claude-code": home + "/.claude/projects/p/1.jsonl",
+                 "antigravity": home + "/.gemini/antigravity/brain/b/transcript.jsonl",
+                 "claude-chat": L + "/Claude/IndexedDB/https_claude.ai_0.indexeddb.leveldb/000003.log"}.get(agent)
+        if store:
+            os.makedirs(os.path.dirname(store))
+            if content == "session":
+                Claude(cwd=HOME + "/Other").tool(at(1), command="ls").save(home + "/.claude")
+            if content:
+                with open(store, "wb") as f:
+                    f.write(b"\0" * 50)
+        src = afa.discover_live(home, root)
+        events, ctx = afa.collect(src, HOME, afa.Report())
+        f = [x for x in afa.attribute(events, ctx) if x["path"] == HOME + "/Documents/x.docx"]
+        self.assertEqual(len(f), 1)
+        return f[0], ctx
+
+    def test_R8_store_on_disk_without_a_readable_session(self):
+        for agent in ("codex", "claude-code", "antigravity", "claude-chat"):
+            for focus in (True, False):         # the unread file alone shows that the agent was used
+                with self.subTest(agent=agent, focus=focus):
+                    f, ctx = self.volume(agent, "junk", focus)
+                    self.assertEqual((f["verdict"], f["rules"]), ("HOLD", ["R7a", "R8"]))
+                    self.assertIn("no session could be read", " ".join(f["blocked"]))
+                    self.assertEqual(ctx.unread, {agent})
+
+    def test_R8_empty_store_blocks_only_an_agent_that_was_used(self):
+        self.assertEqual(self.volume("codex", None, focus=True)[0]["verdict"], "HOLD")
+        self.assertEqual(self.volume("codex", None, focus=False)[0]["verdict"], "USER_GUI_CONFIRMED")
+        self.assertEqual(self.volume()[0]["verdict"], "USER_GUI_CONFIRMED")
+
+    def test_R8_does_not_block_when_the_sessions_were_read(self):
+        f, ctx = self.volume("claude-code", "session")
+        self.assertEqual((f["verdict"], ctx.unread), ("USER_GUI_CONFIRMED", set()))
+
+    def test_R8_unread_store_in_a_loose_collection(self):
+        c = self.gui()
+        self.assertEqual(c.run().find("a.docx", "trash")["verdict"], "USER_GUI_CONFIRMED")
+        d = c.path("Claude", "IndexedDB", "https_claude.ai_0.indexeddb.leveldb")
+        os.makedirs(d)
+        with open(os.path.join(d, "000003.log"), "wb") as f:
+            f.write(b"\0" * 50)
+        f = c.run().find("a.docx", "trash")
+        self.assertEqual((f["verdict"], f["rules"]), ("HOLD", ["R7a", "R8"]))
 
     def test_R8_wal_cleanup_is_not_a_deletion_sign(self):
         c = self.case().fse((at(5), [(HOME + "/.gemini/antigravity/conversations/x.db-wal", flags("removed"), 7)])).run()

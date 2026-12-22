@@ -11,7 +11,7 @@ from .collect_os import _fse_members, c_fsevents, c_history, c_knowledgec, c_off
 from .collect_agents import c_antigravity, c_claude_chat, c_claude_code, c_codex
 from .sources import discover_evidence, discover_live, logical_home
 from .rules import RULESET
-from .attribution import attribute, finalize_context
+from .attribution import attribute, finalize_context, session_gaps
 from .live import collect_anchors, collect_live_state, collect_memory, dump_live_process
 from .report import render
 from .launcher import _PROG, _make_readable, ensure_deps, env_banner, make_app, prog
@@ -167,7 +167,7 @@ def _run(a):
     fgn = [s for s in ctx.sessions if s["foreign_host"]]
     if fgn:
         print("   %d agent session(s) belong to another host or user and were not used for attribution" % len(fgn))
-    for d in ctx.deleted:
+    for d in ctx.deleted + session_gaps(ctx):
         print("   [R8] " + d)
     print("\n[Findings] rule set %s" % RULESET)
     for r in findings:

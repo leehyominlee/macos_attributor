@@ -1,6 +1,6 @@
 """Groups evidence by path and time window and hands it to the rules."""
 from __future__ import annotations
-import fnmatch, re
+import fnmatch, os, re
 from datetime import timedelta
 
 from .config import ACTION_LABEL, ACTOR_LABEL, AF_ACTIONS, ALL_EXT, ARCHIVE_EXT, OFFICE_EXT, ext_of, kst_str
@@ -211,16 +211,36 @@ def session_deletion_signs(ctx, events):
     return sorted(set(signs))
 
 
+def _holds_files(folder):
+    return any(fs for _r, _d, fs in os.walk(folder))
+
+
 def finalize_context(ctx, events, sources):
     for s in ctx.sessions:
         if not s["foreign_host"] and s["cwd"]:
             ctx.collected[s["agent"]] = "session files parsed"
+    # A store on disk proves nothing about the sessions in it: it counts only if a session was read from it.
+    read = {s["agent"] for s in ctx.sessions}
     for fam, (d, state) in sources.store_dirs.items():
-        if state == "readable":
+        if state == "readable" and fam in read:
             ctx.collected.setdefault(fam, "session store readable")
+        elif state == "readable":
+            ctx.unread.add(fam)
         elif state == "unreadable":
             ctx.presence.setdefault(fam, "session store exists but is unreadable")
+    for fam, files in (("codex", sources.codex_db + sources.codex_rollout), ("claude-code", sources.claude_jsonl),
+                       ("antigravity", sources.antigravity),
+                       ("claude-chat", [d for d in sources.claude_chat if _holds_files(os.path.join(d, "IndexedDB"))] + sources.claude_chat_json)):
+        if files and fam not in read:
+            ctx.unread.add(fam)
+            ctx.presence.setdefault(fam, "session files exist")
     ctx.deleted = session_deletion_signs(ctx, events)
+
+
+def session_gaps(ctx):
+    """Agents used on this host whose sessions are not known (R8)."""
+    return ["%s was used on this host (%s) but %s" % (ACTOR_LABEL[a], why, "no session could be read from its session store"
+            if a in ctx.unread else "its session store was not collected") for a, why in sorted(ctx.presence.items()) if a not in ctx.collected]
 
 
 def created_later(ctx, es, e):
@@ -375,8 +395,7 @@ def attribute(events, ctx):
         u["origin"].append(e)
 
     una = {"fsevents", "shell_history", "office_bookmark", "knowledgeC", "trash_origin", "tcc"} - ctx.available
-    missing_stores = ["%s was used on this host (%s) but its session store was not collected" % (ACTOR_LABEL[a], why)
-                      for a, why in sorted(ctx.presence.items()) if a not in ctx.collected]
+    missing_stores = session_gaps(ctx)
     units = [y for u in units for x in split_by_agent(u) for y in split_by_run(x)]
     ctx.edits, ctx.refused = edited_sources(events), refused_turns(events)
     ctx.position = {id(e): i for i, e in enumerate(events)}

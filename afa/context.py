@@ -76,6 +76,7 @@ class Context:
         self.tcc = []
         self.presence = {}                     # agent -> reason it was present on this host
         self.collected = {}                    # agent -> reason its session store counts as collected
+        self.unread = set()                    # agents whose session store was found but gave no session
         self.deleted = []                      # signs of session deletion
         self.sessions = []                     # agent identification per session
         self.available = set()                 # evidence sources that were collected

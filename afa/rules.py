@@ -7,7 +7,7 @@ from .config import ACTOR_LABEL
 # Everything the verdict depends on is in this section. Frozen by git tag before any comparison
 # with ground truth; bump RULESET when changing it.
 
-RULESET = "v4.1"
+RULESET = "v4.2"
 RULES = {
     "R1": "AI confirmed: agent execution record + FSEvents on the same path in the same time window",
     "R2": "Session record only: agent record without matching FSEvents; actor not confirmed",
@@ -21,7 +21,7 @@ RULES = {
     "R6": "Auxiliary only: TCC grants and knowledgeC activity never confirm an actor; a missing record is not counter-evidence",
     "R7a": "Hold: only other operating system records",
     "R7b": "Conflict: user evidence competes with an agent execution, or with an agent command whose result is unknown",
-    "R8": "GUI guard: no GUI confirmation when session records were deleted or not collected",
+    "R8": "GUI guard: no GUI confirmation when session records were deleted, not collected or could not be read",
     "R9": "Attempt: blocked or failed commands are not executions; compared with the final file state",
 }
 VERDICT_LABEL = {

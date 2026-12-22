@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 from .config import ACTION_LABEL, ACTORS, ACTOR_LABEL, AF_ACTIONS, TAB_ORDER, VERSION, kst_str
 from .accounts import OPTIONS, _redact_acct
 from .rules import RULES, RULESET
+from .attribution import session_gaps
 from .live import KEYWORD_LABEL
 
 # ───────────────────────── report ─────────────────────────
@@ -66,7 +67,7 @@ def render(events, findings, rep, ctx, outdir, home, host, mem_by_agent=None, li
                 {"tool_version": VERSION, "ruleset": RULESET, "rules": RULES, "host": host, "home": home, "logical_home": ctx.home,
                  "generated": datetime.now(timezone.utc).isoformat(), "access": rep.access, "accounts": rep.accounts,
                  "anchors": rep.anchors, "agent_sessions": ctx.sessions, "session_deletion_signs": ctx.deleted,
-                 "agents_present": ctx.presence, "session_stores_collected": ctx.collected, "findings": findings})
+                 "agents_present": ctx.presence, "session_stores_collected": ctx.collected, "session_stores_unread": sorted(ctx.unread), "findings": findings})
     esc = _esc
     lst = lambda xs: "<ul>%s</ul>" % "".join("<li>%s</li>" % esc(x) for x in xs) if xs else "—"
     CLS = {"AI_CONFIRMED": "multi", "USER_CLI_CONFIRMED": "ok", "USER_GUI_CONFIRMED": "ok", "AI_WRITTEN_USER_EXECUTED": "multi",
@@ -100,8 +101,7 @@ def render(events, findings, rep, ctx, outdir, home, host, mem_by_agent=None, li
         esc(json.dumps(s["identified_by"]["runtime"], ensure_ascii=False)), esc("; ".join(s["auxiliary"]) or "—")) for s in ctx.sessions) or \
         '<tr><td colspan="5" class="z">No agent sessions collected</td></tr>'
     rule_rows = "".join("<tr><td>%s</td><td>%s</td></tr>" % (k, esc(v)) for k, v in RULES.items())
-    guard = ["Session deletion sign: " + d for d in ctx.deleted] + [
-        "%s was present (%s) but its session store was not collected" % (ACTOR_LABEL[a], w) for a, w in sorted(ctx.presence.items()) if a not in ctx.collected]
+    guard = ["Session deletion sign: " + d for d in ctx.deleted] + session_gaps(ctx)
     guard_html = '<div class="warn">User (GUI) confirmation is disabled (R8).%s</div>' % lst(guard) if guard else ""
 
     def _ac(v):

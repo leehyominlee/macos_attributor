@@ -17,7 +17,7 @@ from urllib.parse import unquote
 
 # ═════ afa/config.py ═════
 
-VERSION = "3.7"
+VERSION = "3.8"
 KST = 9 * 3600
 DISPLAY_TZ = timezone(timedelta(seconds=KST))
 
@@ -1448,6 +1448,7 @@ class Context:
         self.tcc = []
         self.presence = {}                     # agent -> reason it was present on this host
         self.collected = {}                    # agent -> reason its session store counts as collected
+        self.unread = set()                    # agents whose session store was found but gave no session
         self.deleted = []                      # signs of session deletion
         self.sessions = []                     # agent identification per session
         self.available = set()                 # evidence sources that were collected
@@ -2659,7 +2660,7 @@ def logical_home(home, root):
 # Everything the verdict depends on is in this section. Frozen by git tag before any comparison
 # with ground truth; bump RULESET when changing it.
 
-RULESET = "v4.1"
+RULESET = "v4.2"
 RULES = {
     "R1": "AI confirmed: agent execution record + FSEvents on the same path in the same time window",
     "R2": "Session record only: agent record without matching FSEvents; actor not confirmed",
@@ -2673,7 +2674,7 @@ RULES = {
     "R6": "Auxiliary only: TCC grants and knowledgeC activity never confirm an actor; a missing record is not counter-evidence",
     "R7a": "Hold: only other operating system records",
     "R7b": "Conflict: user evidence competes with an agent execution, or with an agent command whose result is unknown",
-    "R8": "GUI guard: no GUI confirmation when session records were deleted or not collected",
+    "R8": "GUI guard: no GUI confirmation when session records were deleted, not collected or could not be read",
     "R9": "Attempt: blocked or failed commands are not executions; compared with the final file state",
 }
 VERDICT_LABEL = {
@@ -2987,16 +2988,36 @@ def session_deletion_signs(ctx, events):
     return sorted(set(signs))
 
 
+def _holds_files(folder):
+    return any(fs for _r, _d, fs in os.walk(folder))
+
+
 def finalize_context(ctx, events, sources):
     for s in ctx.sessions:
         if not s["foreign_host"] and s["cwd"]:
             ctx.collected[s["agent"]] = "session files parsed"
+    # A store on disk proves nothing about the sessions in it: it counts only if a session was read from it.
+    read = {s["agent"] for s in ctx.sessions}
     for fam, (d, state) in sources.store_dirs.items():
-        if state == "readable":
+        if state == "readable" and fam in read:
             ctx.collected.setdefault(fam, "session store readable")
+        elif state == "readable":
+            ctx.unread.add(fam)
         elif state == "unreadable":
             ctx.presence.setdefault(fam, "session store exists but is unreadable")
+    for fam, files in (("codex", sources.codex_db + sources.codex_rollout), ("claude-code", sources.claude_jsonl),
+                       ("antigravity", sources.antigravity),
+                       ("claude-chat", [d for d in sources.claude_chat if _holds_files(os.path.join(d, "IndexedDB"))] + sources.claude_chat_json)):
+        if files and fam not in read:
+            ctx.unread.add(fam)
+            ctx.presence.setdefault(fam, "session files exist")
     ctx.deleted = session_deletion_signs(ctx, events)
+
+
+def session_gaps(ctx):
+    """Agents used on this host whose sessions are not known (R8)."""
+    return ["%s was used on this host (%s) but %s" % (ACTOR_LABEL[a], why, "no session could be read from its session store"
+            if a in ctx.unread else "its session store was not collected") for a, why in sorted(ctx.presence.items()) if a not in ctx.collected]
 
 
 def created_later(ctx, es, e):
@@ -3151,8 +3172,7 @@ def attribute(events, ctx):
         u["origin"].append(e)
 
     una = {"fsevents", "shell_history", "office_bookmark", "knowledgeC", "trash_origin", "tcc"} - ctx.available
-    missing_stores = ["%s was used on this host (%s) but its session store was not collected" % (ACTOR_LABEL[a], why)
-                      for a, why in sorted(ctx.presence.items()) if a not in ctx.collected]
+    missing_stores = session_gaps(ctx)
     units = [y for u in units for x in split_by_agent(u) for y in split_by_run(x)]
     ctx.edits, ctx.refused = edited_sources(events), refused_turns(events)
     ctx.position = {id(e): i for i, e in enumerate(events)}
@@ -3710,7 +3730,7 @@ def render(events, findings, rep, ctx, outdir, home, host, mem_by_agent=None, li
                 {"tool_version": VERSION, "ruleset": RULESET, "rules": RULES, "host": host, "home": home, "logical_home": ctx.home,
                  "generated": datetime.now(timezone.utc).isoformat(), "access": rep.access, "accounts": rep.accounts,
                  "anchors": rep.anchors, "agent_sessions": ctx.sessions, "session_deletion_signs": ctx.deleted,
-                 "agents_present": ctx.presence, "session_stores_collected": ctx.collected, "findings": findings})
+                 "agents_present": ctx.presence, "session_stores_collected": ctx.collected, "session_stores_unread": sorted(ctx.unread), "findings": findings})
     esc = _esc
     lst = lambda xs: "<ul>%s</ul>" % "".join("<li>%s</li>" % esc(x) for x in xs) if xs else "—"
     CLS = {"AI_CONFIRMED": "multi", "USER_CLI_CONFIRMED": "ok", "USER_GUI_CONFIRMED": "ok", "AI_WRITTEN_USER_EXECUTED": "multi",
@@ -3744,8 +3764,7 @@ def render(events, findings, rep, ctx, outdir, home, host, mem_by_agent=None, li
         esc(json.dumps(s["identified_by"]["runtime"], ensure_ascii=False)), esc("; ".join(s["auxiliary"]) or "—")) for s in ctx.sessions) or \
         '<tr><td colspan="5" class="z">No agent sessions collected</td></tr>'
     rule_rows = "".join("<tr><td>%s</td><td>%s</td></tr>" % (k, esc(v)) for k, v in RULES.items())
-    guard = ["Session deletion sign: " + d for d in ctx.deleted] + [
-        "%s was present (%s) but its session store was not collected" % (ACTOR_LABEL[a], w) for a, w in sorted(ctx.presence.items()) if a not in ctx.collected]
+    guard = ["Session deletion sign: " + d for d in ctx.deleted] + session_gaps(ctx)
     guard_html = '<div class="warn">User (GUI) confirmation is disabled (R8).%s</div>' % lst(guard) if guard else ""
 
     def _ac(v):
@@ -4310,7 +4329,7 @@ def _run(a):
     fgn = [s for s in ctx.sessions if s["foreign_host"]]
     if fgn:
         print("   %d agent session(s) belong to another host or user and were not used for attribution" % len(fgn))
-    for d in ctx.deleted:
+    for d in ctx.deleted + session_gaps(ctx):
         print("   [R8] " + d)
     print("\n[Findings] rule set %s" % RULESET)
     for r in findings:
