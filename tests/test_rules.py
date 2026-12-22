@@ -20,12 +20,44 @@ class Base(unittest.TestCase):
         self.assertEqual((f["verdict"], f["rules"][0]), (verdict, rule), f)
 
 
+class AllCombinations(unittest.TestCase):
+    """Every combination of evidence, checked against the written rules rather than against the code."""
+    KEYS = ["agent_exec", "agent_fse", "agent_unknown", "agent_attempt", "shell_cmd", "shell_fse", "office", "gui_focus", "trash_origin",
+            "fse", "proposal", "human_exec", "agent_record", "session_deleted", "cli_ambiguous"]
+
+    def test_verdicts_follow_the_written_rules(self):
+        import itertools
+        for bits in itertools.product((0, 1), repeat=len(self.KEYS)):
+            h = dict(zip(self.KEYS, bits))
+            agent = h["agent_exec"] or h["agent_unknown"] or h["agent_attempt"]
+            if (h["agent_fse"] and not h["agent_exec"]) or (h["shell_fse"] and not h["shell_cmd"]) or (agent and not h["agent_record"]) \
+                    or ((h["agent_fse"] or h["shell_fse"]) and not h["fse"]):
+                continue                        # cannot occur
+            r = afa.judge(dict({k: ["x"] for k in self.KEYS if h[k]}, agents=["codex"] if agent else [], proposer="codex"))
+            user = h["shell_cmd"] or h["human_exec"]
+            must = {
+                "AI_CONFIRMED": h["agent_exec"] and h["agent_fse"] and not user,
+                "CONFLICT": h["agent_exec"] and user,
+                "AI_WRITTEN_USER_EXECUTED": h["proposal"] and h["human_exec"] and not h["agent_exec"],
+            }
+            for v, expected in must.items():
+                self.assertEqual(r["verdict"] == v, bool(expected), (v, h))
+            if r["verdict"] == "USER_CLI_CONFIRMED":
+                self.assertTrue(h["shell_cmd"] and h["shell_fse"], h)
+            if r["verdict"] == "SHELL_RECORD_ONLY":
+                self.assertTrue(h["shell_cmd"] and not h["shell_fse"], h)
+            if r["verdict"] == "USER_GUI_CONFIRMED":
+                self.assertTrue((h["office"] or h["gui_focus"]) and (h["trash_origin"] or h["fse"]), h)
+                self.assertFalse(h["agent_record"] or h["session_deleted"] or h["cli_ambiguous"] or user, h)
+            self.assertEqual(r["confirmed"], r["verdict"] in afa.CONFIRMED)
+
+
 class RuleEngine(unittest.TestCase):
     """judge() alone: verdict for each rule and for each removal."""
     FULL = {
         "R1": ({"agent_exec": ["x"], "agent_fse": ["x"], "fse": ["x"], "agents": ["codex"], "agent_record": ["x"]}, "AI_CONFIRMED",
                {"agent_fse": "SESSION_RECORD_ONLY", "agent_exec": "HOLD"}),
-        "R3": ({"shell_cmd": ["x"]}, "USER_CLI_CONFIRMED", {"shell_cmd": "HOLD"}),
+        "R3": ({"shell_cmd": ["x"], "shell_fse": ["x"], "fse": ["x"]}, "USER_CLI_CONFIRMED", {"shell_cmd": "HOLD", "shell_fse": "SHELL_RECORD_ONLY"}),
         "R4 office+fse": ({"office": ["x"], "fse": ["x"]}, "USER_GUI_CONFIRMED", {"office": "HOLD", "fse": "HOLD"}),
         "R4 office+trash": ({"office": ["x"], "trash_origin": ["x"]}, "USER_GUI_CONFIRMED", {"office": "HOLD", "trash_origin": "HOLD"}),
         "R4 focus+fse": ({"gui_focus": ["x"], "fse": ["x"]}, "USER_GUI_CONFIRMED", {"gui_focus": "HOLD", "fse": "HOLD"}),
@@ -60,7 +92,7 @@ class RuleEngine(unittest.TestCase):
 
     def test_deletion_guard_only_limits_gui(self):
         g = {"session_deleted": ["x"]}
-        self.assertEqual(afa.judge(dict(g, shell_cmd=["x"]))["verdict"], "USER_CLI_CONFIRMED")
+        self.assertEqual(afa.judge(dict(g, shell_cmd=["x"], shell_fse=["x"]))["verdict"], "USER_CLI_CONFIRMED")
         self.assertEqual(afa.judge(dict(g, agent_exec=["x"], agent_fse=["x"], agents=["codex"]))["verdict"], "AI_CONFIRMED")
 
     def test_conflict(self):
@@ -113,7 +145,7 @@ class EndToEnd(Base):
     def test_R3_cli(self):
         c = self.case().shell("cd ~/Downloads", "rm a.docx").fse((at(5), [REMOVED("a.docx")])).run()
         f = c.find("a.docx")
-        self.verdict(f, "USER_CLI_CONFIRMED", "R3")
+        self.verdict(f, "USER_CLI_CONFIRMED", "R3a")
         self.assertEqual((f["author"], f["executor"]), ("User", "User"))
         c = self.case().fse((at(5), [REMOVED("a.docx")])).run()
         self.verdict(c.find("a.docx"), "HOLD", "R7a")
@@ -122,8 +154,20 @@ class EndToEnd(Base):
         c = self.case().shell("cd ~/Downloads", "rm a.docx").office((D + "a.docx", at(1))).fse(
             (at(5), [REMOVED("a.docx")]), (at(20), [REMOVED("a.docx", 6)])).run()
         rs = [f for f in c.findings if f["path"] == D + "a.docx"]
-        self.assertEqual(sorted(f["verdict"] for f in rs), ["HOLD", "HOLD", "USER_CLI_CONFIRMED"])
+        self.assertEqual(sorted(f["verdict"] for f in rs), ["HOLD", "HOLD", "SHELL_RECORD_ONLY"])
         self.assertTrue(any("2 FSEvents windows fit" in n for f in rs for n in f["notes"]))
+        self.assertTrue(any("2 windows fit" in m for f in rs for m in f["missing"]))
+
+    def test_R3b_history_alone_does_not_confirm(self):
+        for logs in ([], [(at(5), [(D + "b.docx", flags("removed"), 5)])], [(at(5), [(D + "a.docx", flags("modified"), 5)])]):
+            c = self.case().shell("cd ~/Downloads", "rm a.docx").office((D + "a.docx", at(1)))
+            f = (c.fse(*logs) if logs else c).run().find("a.docx", "file_delete")
+            self.verdict(f, "SHELL_RECORD_ONLY", "R3b")
+            self.assertEqual((f["confirmed"], f["author"], f["executor"]), (False, "User", "Undetermined"))
+
+    def test_R3b_never_becomes_a_gui_confirmation(self):
+        g = {"office": ["x"], "gui_focus": ["x"], "trash_origin": ["x"], "fse": ["x"], "shell_cmd": ["x"]}
+        self.assertEqual(afa.judge(g)["verdict"], "SHELL_RECORD_ONLY")
 
     def gui(self, office=True, focus=True, trash=True, fse=True, extra=None):
         c = self.case()
@@ -266,7 +310,7 @@ class EndToEnd(Base):
 
     def test_upload_typed_by_the_user(self):
         c = self.case().shell("cd ~/Downloads", "curl -T a.docx https://example.test/x").fse((at(5), [(D + "a.docx", flags("modified"), 5)])).run()
-        self.assertEqual(c.find("a.docx", "upload")["verdict"], "USER_CLI_CONFIRMED")
+        self.assertEqual(c.find("a.docx", "upload")["verdict"], "SHELL_RECORD_ONLY")
 
     def test_rsync_copy_is_confirmed_with_fsevents(self):
         cmd = "rsync -a a.docx b.docx"
@@ -361,7 +405,7 @@ class EndToEnd(Base):
         c = self.case().shell("rm q.docx").run()
         self.verdict(c.find(HOME + "/q.docx"), "HOLD", "R7a")
         c = self.case().shell("rm q.docx").fse((at(5), [(HOME + "/q.docx", flags("removed"), 5)])).run()
-        self.verdict(c.find(HOME + "/q.docx"), "USER_CLI_CONFIRMED", "R3")
+        self.verdict(c.find(HOME + "/q.docx"), "USER_CLI_CONFIRMED", "R3a")
 
     def test_wildcard_skips_system_temporary_files(self):
         S = HOME + "/Library/Application Support/com.apple.sharedfilelist/x.RecentDocuments.sfl4"
@@ -436,7 +480,7 @@ class V31(Base):
         gone = [(D + "a.png", flags("renamed"), 5), (HOME + "/.Trash/a.png", flags("renamed"), 5)]
         c = self.case().shell("cd ~/Downloads", "mv a.png ~/.Trash/").fse((at(5), dl), (at(10), gone)).run()
         f = c.find("a.png")
-        self.verdict(f, "USER_CLI_CONFIRMED", "R3")
+        self.verdict(f, "USER_CLI_CONFIRMED", "R3a")
         self.assertEqual((f["action"], f["window"][1]), ("trash", at(10).isoformat()))
 
     def test_rename_split_over_two_logs_is_kept(self):
@@ -463,7 +507,7 @@ class V31(Base):
 
     def test_copied_archive_is_one_finding(self):
         c = self.case().shell("cd ~/Downloads", "cp a.zip b.zip").fse((at(5), [(D + "b.zip", flags("created"), 5)])).run()
-        self.verdict(c.find("b.zip"), "USER_CLI_CONFIRMED", "R3")
+        self.verdict(c.find("b.zip"), "USER_CLI_CONFIRMED", "R3a")
 
     def volume(self, *fl, cmd=None):
         c = self.case()

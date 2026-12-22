@@ -513,7 +513,7 @@ def _judge_unit(u, ctx, office, sfl, proposals, unresolved_agent, agent_paths, u
     rec += ["unresolved agent command mentions this name: `%s`" % e.target[:100] for e in unresolved_agent if base in (e.command or "")]
     ev = {
         "agent_exec": [desc(c) for c in ex], "agent_unknown": [desc(c) for c in un], "agent_attempt": [desc(c) for c in at],
-        "agent_fse": fse_d if ex and g and g["t1"] else [], "fse": fse_d, "shell_cmd": [desc(c) for c in shell],
+        "agent_fse": fse_d if ex and g and g["t1"] else [], "shell_fse": fse_d if shell and g and g["t1"] else [], "fse": fse_d, "shell_cmd": [desc(c) for c in shell],
         "office": ["%s, last used %s KST" % (b.detail, kst_str(b.ts) or "unknown") for b in bm],
         "gui_focus": ["%s %ds within %s" % (a, s, window) for a, s in sorted(gui.items(), key=lambda x: -x[1])],
         "trash_origin": ["%s from %s" % (e.links[0][1], e.links[0][0]) for e in u["origin"]],
@@ -522,6 +522,8 @@ def _judge_unit(u, ctx, office, sfl, proposals, unresolved_agent, agent_paths, u
         "cli_ambiguous": [desc(c) for c in u["cli_ambiguous"]], "agents": [c.actor_family for c in ag],
         "proposer": match[0].actor_family if match else None, "unavailable": una,
     }
+    if u["candidates"]:
+        ev["why_missing"] = {"shell_fse": "%d windows fit; the history has no time to choose one" % len(u["candidates"])}
     r = judge(ev)
     aux, notes = [], []
     if tot:
@@ -538,6 +540,8 @@ def _judge_unit(u, ctx, office, sfl, proposals, unresolved_agent, agent_paths, u
         notes.append("history has no timestamps; %d FSEvents windows fit: %s" % (len(u["candidates"]), "; ".join(
             "~%s KST%s" % (kst_str(c["t1"]) or "?", " (Terminal in focus)" if _focus_summary(ctx, c["t0"], c["t1"])[0].get("Terminal") else "")
             for c in u["candidates"])))
+    if r["verdict"] == "USER_CLI_CONFIRMED" and not any(c.ts for c in shell):
+        notes.append("the history has no timestamps; the command is matched by path and action to the only window that fits in the collected logs")
     if shell and not g and not u["candidates"]:
         notes.append("no FSEvents record fits the command; whether it took effect is not established")
     if len(shell) < len(shell_all):

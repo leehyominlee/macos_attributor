@@ -77,7 +77,7 @@ def render(events, findings, rep, ctx, outdir, home, host, mem_by_agent=None, li
         when = r["time_kst"] or r["window_kst"] or "time unknown"
         return ('<tr class="%s"><td>%s<br><span class="note">%s</span></td><td>%s%s</td><td><b>%s</b><br><span class="note">%s</span></td>'
                 '<td>%s</td><td>%s</td><td class="r">%s</td><td class="r">%s</td><td class="r">%s</td></tr>'
-                % (CLS.get(r["verdict"], "unk" if r["verdict"] in ("HOLD", "SESSION_RECORD_ONLY") else "no"), esc(r["label"]),
+                % (CLS.get(r["verdict"], "unk" if r["verdict"] in ("HOLD", "SESSION_RECORD_ONLY", "SHELL_RECORD_ONLY") else "no"), esc(r["label"]),
                    esc(", ".join(r["rules"])), esc(r["path"]), lk, esc(r["action_label"]), esc(when), esc(r["author"]), esc(r["executor"]),
                    lst(r["satisfied"]), lst(r["missing"] + ["blocked — " + b for b in r["blocked"]]),
                    lst(["final state: " + r["final_state"]] + r["notes"] + ["auxiliary: " + a for a in r["auxiliary"]])))
