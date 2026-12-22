@@ -14,7 +14,7 @@ import argparse, fnmatch, glob, json, os, plistlib, posixpath, re, sqlite3, stru
 from datetime import datetime, timedelta, timezone
 from urllib.parse import unquote
 
-VERSION = "3.0"
+VERSION = "3.1"
 KST = 9 * 3600
 DISPLAY_TZ = timezone(timedelta(seconds=KST))
 
@@ -2258,7 +2258,7 @@ def cowork_messages(idb_dir):
 # Everything the verdict depends on is in this section. Frozen by git tag before any comparison
 # with ground truth; bump RULESET when changing it.
 
-RULESET = "v3.0"
+RULESET = "v3.1"
 RULES = {
     "R1": "AI confirmed: agent execution record + FSEvents on the same path in the same time window",
     "R2": "Session record only: agent record without matching FSEvents; actor not confirmed",
@@ -2375,14 +2375,23 @@ def _win(e):
     return (e.t0, e.t1, None if e.t1 else e.detail)
 
 
+def _in_log(ctx, path, node, log):
+    return any(x.node == node and x.detail == log and "renamed" in x.flags for x in ctx.fse.get(path, []))
+
+
 def rename_peers(ctx, e):
-    """(previous path, next path) of a renamed record: same file node, renamed flag, same or adjacent log."""
+    """(previous path, next path) of a renamed record: same file node, renamed flag, same or adjacent log.
+
+    A peer in the adjacent log counts only when that log does not name this path too; otherwise the
+    rename belongs to the other log, and this record is an earlier change of the same file."""
     prev = nxt = None
     if e.node is None or "renamed" not in e.flags:
         return prev, nxt
     for o in ctx.nodes.get((e.node, e.target.startswith("/Volumes/")), []):
         near = o.detail == e.detail or (e.t1 and (o.t1 == e.t0 or o.t0 == e.t1))
         if o.target == e.target or not near:
+            continue
+        if o.detail != e.detail and (_in_log(ctx, e.target, e.node, o.detail) or _in_log(ctx, o.target, e.node, e.detail)):
             continue
         if (o.t1 or 0, o.eid) < (e.t1 or 0, e.eid) if (o.t1 and e.t1) else o.eid < e.eid:
             prev = o.target
@@ -2391,7 +2400,39 @@ def rename_peers(ctx, e):
     return prev, nxt
 
 
-_TEMPISH = re.compile(r"\.download/|/~\$|/\.~lock|\.tmp$|\.sb-|/\.dat\.|\.crdownload$|/\.TemporaryItems/|\(A Document Being Saved")
+_TEMPISH = re.compile(r"\.download/|/~\$|/\.~lock|\.tmp$|\.sb-|/\.dat\.|\.crdownload$|/\.TemporaryItems/|\(A Document Being Saved|/zi[A-Za-z0-9]{6}$")
+_DOWNLOAD = re.compile(r"\.download/|\.crdownload$")
+
+
+def lock_file(path):
+    """Office owner files: ~$name, or ~$ in place of the first two characters for longer names."""
+    d, n = path.rsplit("/", 1)
+    return [d + "/~$" + n, d + "/~$" + n[2:]]
+
+
+def replaced_by_save(ctx, g):
+    """Office saved the document: its owner file exists in the same window and a file node never seen
+    before took over the path. The owner file alone only shows that the document was opened."""
+    if ext_of(g["path"]) not in OFFICE_EXT:
+        return None
+    lock = next((q for q in lock_file(g["path"]) if any(_win(x) == (g["t0"], g["t1"], None if g["t1"] else g["log"])
+                                                        for x in ctx.fse.get(q, []))), None)
+    if not lock:
+        return None
+    ev = ctx.fse[g["path"]]
+    for e in g["events"]:
+        i = ev.index(e)
+        earlier = [x for x in ev[:i] if x.node != e.node]
+        seen = any(x.node == e.node for x in ev[:i])
+        if e.node is None or "renamed" not in e.flags or "cloned" in e.flags or seen or not earlier:
+            continue
+        prev, nxt = rename_peers(ctx, e)
+        if (prev and not _TEMPISH.search(prev)) or (prev and _DOWNLOAD.search(prev)):
+            continue                            # an existing file or a download was moved here
+        if nxt and "inode_meta_mod" not in e.flags:
+            continue                            # an older file leaving this path
+        return lock
+    return None
 
 
 def path_groups(ctx, path):
@@ -2399,30 +2440,48 @@ def path_groups(ctx, path):
     out = {}
     for e in ctx.fse.get(path, []):
         g = out.setdefault(_win(e), {"path": path, "t0": e.t0, "t1": e.t1, "log": e.detail, "flags": set(),
-                                     "to": None, "from": None, "events": []})
+                                     "to": None, "from": None, "moves": [], "open_rename": False, "events": []})
         g["flags"] |= set(e.flags); g["events"].append(e)
         p, n = rename_peers(ctx, e)
         g["from"], g["to"] = p or g["from"], n or g["to"]
+        if n:
+            g["moves"].append(n)
+        if "renamed" in e.flags and not n and not p:
+            g["open_rename"] = True             # renamed, other side unknown
+        if p and _TEMPISH.search(p) and not _DOWNLOAD.search(p):
+            g["swapped_in"] = p                 # written under a temporary name, then renamed to this path
+    for g in out.values():
+        g["saved_with"] = replaced_by_save(ctx, g)
+        trash = [m for m in g["moves"] if in_trash(m)]
+        if trash and not in_trash(path):
+            g["to"] = trash[-1]
     return list(out.values())
 
 
 def observed_actions(g):
     """Actions an FSEvents group shows by itself."""
     f, acts = g["flags"], []
+    if re.fullmatch(r"/Volumes/[^/]+", g["path"]):
+        return ["volume_op"] if "is_dir" in f and f & {"removed", "unmount"} else []
     if "is_dir" in f and "is_file" not in f:
         return ["file_delete"] if "removed" in f else []
-    to, fr = g["to"], g["from"]
-    if to and not _TEMPISH.search(to):
-        acts.append("trash" if in_trash(to) and not in_trash(g["path"]) else "file_move")
-    if "removed" in f:
+    to, fr, swapped = g["to"], g["from"], g.get("swapped_in")
+    for m in g["moves"]:
+        a = "trash" if in_trash(m) and not in_trash(g["path"]) else "file_move"
+        if not _TEMPISH.search(m) and a not in acts:
+            acts.append(a)
+    if "removed" in f and not swapped:          # a swapped-in file replaces the removed one
         acts.append("trash_empty" if in_trash(g["path"]) else "file_delete")
     if in_trash(g["path"]):
         return [a for a in acts if a != "file_move" or not in_trash(to or "")]
-    if fr and _TEMPISH.search(fr) and ".download/" not in fr:
+    is_archive = ext_of(g["path"]) in ARCHIVE_EXT
+    if is_archive and "created" in f and "cloned" not in f and not (fr and _DOWNLOAD.search(fr)):
+        acts.append("archive")
+    elif swapped or g.get("saved_with"):
         acts.append("content_modify")           # atomic save through a temporary file
     elif "renamed" in f and not to and not fr:
         acts.append("content_modify" if len({e.node for e in g["events"]}) > 1 else "file_move")
-    if "modified" in f and "created" not in f and "content_modify" not in acts:
+    if "modified" in f and "created" not in f and not is_archive and "content_modify" not in acts:
         acts.append("content_modify")
     if "cloned" in f and "created" in f:
         acts.append("file_copy")
@@ -2435,9 +2494,9 @@ def compatible(action, g):
     if action in ("file_delete", "secure_delete", "trash_empty"):
         return "removed" in f
     if action == "trash":
-        return "renamed" in f and (g["to"] is None or in_trash(g["to"]))
-    if action == "file_move":
-        return "renamed" in f
+        return any(in_trash(m) for m in g["moves"]) or (not g["moves"] and g["open_rename"])
+    if action == "file_move":                  # a file that only arrived here was not moved away
+        return bool(g["moves"]) or g["open_rename"]
     if action in ("file_copy", "create", "archive"):
         return bool(f & {"created", "cloned", "folder_created", "renamed", "modified"})
     if action == "content_modify":
@@ -2569,6 +2628,8 @@ def attribute(events, ctx):
 
     for (path, action), cs in sorted(claims.items(), key=lambda kv: kv[0]):
         wins = [g for g in groups(path) if compatible(action, g)]
+        if action == "volume_op" and all(re.search(r"\b(eject|unmount\w*|umount|detach)\b", c.command or "") for c in cs):
+            wins = [g for g in wins if g["flags"] & {"removed", "unmount"}]
         by, loose = {}, None
         timed = [c for c in cs if c.ts]
         untimed = [c for c in cs if not c.ts]
@@ -2604,7 +2665,8 @@ def attribute(events, ctx):
 
     ambiguous = [(u["path"], u["action"], {_win_key(g) for g in u["candidates"]}, u) for u in units if u["candidates"]]
     for path in sorted(ctx.fse):
-        if ext_of(path) not in ALL_EXT or _TEMPISH.search(path) or not path.startswith(("/Users/", "/Volumes/")) or _NOISE.search(path):
+        volume = re.fullmatch(r"/Volumes/[^/]+", path)
+        if (ext_of(path) not in ALL_EXT and not volume) or _TEMPISH.search(path) or not path.startswith(("/Users/", "/Volumes/")) or _NOISE.search(path):
             continue
         for g in groups(path):
             for a in observed_actions(g):
@@ -2641,7 +2703,9 @@ def _win_key(g):
 
 
 def _family(a):
-    return "delete" if a in ("file_delete", "secure_delete", "trash_empty", "mru_wipe") else a
+    if a in ("file_delete", "secure_delete", "trash_empty", "mru_wipe"):
+        return "delete"
+    return "create" if a in ("create", "archive", "file_copy") else a
 
 
 def _focus_summary(ctx, t0, t1):
@@ -2669,8 +2733,8 @@ _TCC_FOLDER = {"Downloads": "kTCCServiceSystemPolicyDownloadsFolder", "Desktop":
 def _judge_unit(u, ctx, office, sfl, proposals, unresolved_agent, agent_paths, una, missing_stores):
     path, action, g, cs = u["path"], u["action"], u["g"], u["claims"]
     links = [l for c in cs for l in c.links if path in l] + [tuple(e.links[0]) for e in u["origin"]]
-    if g and g["to"]:
-        links.append((path, g["to"]))
+    if g:
+        links += [(path, m) for m in g["moves"]]
     if g and g["from"] and not _TEMPISH.search(g["from"]):
         links.append((g["from"], path))
     links = list(dict.fromkeys(tuple(l) for l in links))
@@ -2732,6 +2796,12 @@ def _judge_unit(u, ctx, office, sfl, proposals, unresolved_agent, agent_paths, u
     if u["cli_ambiguous"]:
         notes.append("an untimed shell command may explain this event: " + ev["cli_ambiguous"][0])
     state = final_state(ctx, path)
+    if g and g.get("saved_with") and action == "content_modify":
+        notes.append("Office owner file in the same window: %s; the saved value is not recorded" % g["saved_with"])
+    if not cs and action == "volume_op":
+        notes.append("the volume disappeared; ejecting, unplugging and shutdown leave the same record")
+    if not cs and action == "archive":
+        notes.append("an archive file was created; the tool and its contents are not recorded")
     if at:
         notes.append("recorded result: " + at[0].reason)
         notes.append("FSEvents show a matching change in the same window despite the failure; its executor is not established" if g

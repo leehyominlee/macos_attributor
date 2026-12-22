@@ -242,5 +242,104 @@ class EndToEnd(Base):
         self.assertIn("SESSION_RECORD_ONLY", [f["verdict"] for f in c.run().findings if f["path"].endswith("a.docx")])
 
 
+class V31(Base):
+    """Defects found when v3.0 was compared with the scenario list. Each has the evidence removed in turn."""
+    W = D + "contract.docx"
+    LOCK = D + "~$ntract.docx"
+
+    def acts(self, c, path):
+        return sorted((f["action"], f["window"][1]) for f in c.findings if f["path"] == path)
+
+    def save(self, lock=True, swap=True, trash=False, **kw):
+        first = [(self.W, flags("created"), 5)]
+        logs = []
+        if lock:
+            logs.append((self.LOCK, flags("created", "removed", "modified"), 8))
+        if swap:
+            logs.append((self.W, flags("renamed", "inode_meta_mod"), 6))
+        logs2 = [(self.W, flags("renamed"), 6), (HOME + "/.Trash/contract.docx", flags("renamed"), 6)] if trash else []
+        c = self.case().office((self.W, at(9)))
+        return c.fse((at(5), first), (at(10), logs), (at(20), logs2)).run()
+
+    def test_office_save_is_a_content_change(self):
+        f = self.save().find(self.W, "content_modify")
+        self.verdict(f, "USER_GUI_CONFIRMED", "R4")
+        self.assertEqual(f["window"][1], at(10).isoformat())
+        self.assertTrue(any("owner file" in n for n in f["notes"]))
+
+    def test_office_save_survives_a_later_trash(self):
+        self.assertEqual(self.acts(self.save(trash=True), self.W), [("content_modify", at(10).isoformat()), ("trash", at(20).isoformat())])
+
+    def test_owner_file_split_over_two_logs(self):
+        c = self.case().fse((at(5), [(self.W, flags("created"), 5), (self.LOCK, flags("created"), 8)]),
+                            (at(10), [(self.W, flags("renamed", "inode_meta_mod"), 6), (self.LOCK, flags("removed"), 8)])).run()
+        self.assertIn(("content_modify", at(10).isoformat()), self.acts(c, self.W))
+
+    def test_opening_or_replacing_alone_is_not_an_office_save(self):
+        self.assertEqual([a for a, _ in self.acts(self.save(swap=False), self.W)], [])
+        self.assertNotIn("content_modify", [a for a, _ in self.acts(self.save(lock=False), self.W)])
+
+    def test_open_then_replace_by_download_is_not_a_save(self):
+        c = self.case().fse((at(5), [(self.W, flags("created"), 5)]), (at(10), [
+            (self.LOCK, flags("created", "removed"), 8), (self.W, flags("renamed"), 5), (HOME + "/.Trash/contract.docx", flags("renamed"), 5),
+            (self.W + ".download/contract.docx", flags("created", "renamed"), 7), (self.W, flags("renamed"), 7)])).run()
+        self.assertEqual(self.acts(c, self.W), [("trash", at(10).isoformat())])
+
+    def test_other_formats_need_more_than_an_owner_file(self):
+        c = self.case().fse((at(5), [(D + "a.png", flags("created"), 5)]), (at(10), [
+            (D + "~$a.png", flags("created"), 8), (D + "a.png", flags("renamed", "inode_meta_mod"), 6)])).run()
+        self.assertNotIn("content_modify", [a for a, _ in self.acts(c, D + "a.png")])
+
+    def test_trash_is_reported_only_in_its_own_window(self):
+        dl = [(D + "a.png.download/a.png", flags("created", "renamed"), 5), (D + "a.png", flags("renamed"), 5)]
+        gone = [(D + "a.png", flags("renamed"), 5), (HOME + "/.Trash/a.png", flags("renamed"), 5)]
+        c = self.case().shell("cd ~/Downloads", "mv a.png ~/.Trash/").fse((at(5), dl), (at(10), gone)).run()
+        f = c.find("a.png")
+        self.verdict(f, "USER_CLI_CONFIRMED", "R3")
+        self.assertEqual((f["action"], f["window"][1]), ("trash", at(10).isoformat()))
+
+    def test_rename_split_over_two_logs_is_kept(self):
+        c = self.case().fse((at(5), [(D + "a.png", flags("renamed"), 5)]), (at(10), [(HOME + "/.Trash/a.png", flags("renamed"), 5)])).run()
+        self.assertEqual(self.acts(c, D + "a.png"), [("trash", at(5).isoformat())])
+
+    def zip(self, temp=True):
+        r = [(D + "f.zip", flags("created", "removed"), 5)]
+        if temp:
+            r += [(D + "ziV2qzzP", flags("created", "renamed"), 6), (D + "f.zip", flags("renamed"), 6)]
+        return self.case().fse((at(5), r)).run()
+
+    def test_zip_temporary_swap_is_not_a_deletion(self):
+        self.assertEqual([a for a, _ in self.acts(self.zip(), D + "f.zip")], ["archive"])
+        self.assertIn("file_delete", [a for a, _ in self.acts(self.zip(temp=False), D + "f.zip")])
+
+    def test_finder_archive(self):
+        c = self.case().fse((at(5), [(D + "Archive.zip", flags("created", "finderinfo_mod"), 5)])).run()
+        self.verdict(c.find("Archive.zip", "archive"), "HOLD", "R7a")
+        for r in ([(D + "Archive.zip", flags("created", "cloned"), 5)],
+                  [(D + "Archive.zip.download/Archive.zip", flags("created", "renamed"), 5), (D + "Archive.zip", flags("renamed"), 5)]):
+            c = self.case().fse((at(5), r)).run()
+            self.assertNotIn("archive", [a for a, _ in self.acts(c, D + "Archive.zip")])
+
+    def test_copied_archive_is_one_finding(self):
+        c = self.case().shell("cd ~/Downloads", "cp a.zip b.zip").fse((at(5), [(D + "b.zip", flags("created"), 5)])).run()
+        self.verdict(c.find("b.zip"), "USER_CLI_CONFIRMED", "R3")
+
+    def volume(self, *fl, cmd=None):
+        c = self.case()
+        if cmd:
+            c.shell(cmd)
+        return c.fse((at(5), [("/Volumes/USB", flags("is_dir", *fl), 5)])).run()
+
+    def test_volume_removal(self):
+        f = self.volume("removed").find("/Volumes/USB", "volume_op")
+        self.verdict(f, "HOLD", "R7a")
+        self.assertTrue(any("unplugging" in n for n in f["notes"]))
+        self.assertEqual(self.volume("folder_created").findings, [])
+
+    def test_eject_does_not_match_a_mount(self):
+        self.assertIsNotNone(self.volume("removed", cmd="diskutil eject /Volumes/USB").find("/Volumes/USB")["window"][1])
+        self.assertIsNone(self.volume("mount", cmd="diskutil eject /Volumes/USB").find("/Volumes/USB")["window"][1])
+
+
 if __name__ == "__main__":
     unittest.main()
