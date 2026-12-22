@@ -1,0 +1,2 @@
+# Same bytes on every platform, so that the hash of the tool is stable
+* text=auto eol=lf
