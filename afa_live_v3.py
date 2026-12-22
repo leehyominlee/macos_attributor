@@ -14,7 +14,7 @@ import argparse, fnmatch, glob, json, os, plistlib, posixpath, re, sqlite3, stru
 from datetime import datetime, timedelta, timezone
 from urllib.parse import unquote
 
-VERSION = "3.1"
+VERSION = "3.2"
 KST = 9 * 3600
 DISPLAY_TZ = timezone(timedelta(seconds=KST))
 
@@ -606,6 +606,10 @@ def _verb_ops(verb, args, bad, P, state):
         return []
     if verb == "xargs" and any(a in ("rm", "mv", "srm") for a in args):
         return [_op("file_delete" if "mv" not in args else "file_move", unresolved=["<xargs input>"], note="xargs")]
+    if verb == "defaults" and len(args) > 2 and args[0] in ("delete", "write") and any("Recent" in a for a in args[2:]):
+        dom = ".GlobalPreferences" if args[1] in ("-g", "-globalDomain", "NSGlobalDomain") else args[1]
+        p = norm_path("~/Library/Preferences/%s.plist" % dom, None, state.home) if "/" not in dom else P(dom)
+        return [_op("mru_wipe", [p], unresolved=[] if p else [dom], note="defaults %s %s" % (args[0], args[2]))]
     if verb == "osascript":
         return code_ops(" ".join(args), state, [])
     if verb == "diskutil" and args and re.match(r"(?i)eject|unmount|erase|ap\w*$", args[0]):
@@ -1305,7 +1309,7 @@ class Sources:
         self.knowledgec, self.history, self.fsevents, self.sfl, self.office = [], [], [], [], []
         self.trash_ds, self.trash_dirs, self.tcc = [], [], []
         self.codex_db, self.codex_rollout, self.claude_jsonl, self.antigravity = [], [], [], []
-        self.claude_chat = []
+        self.claude_chat, self.claude_chat_json = [], []
         self.account_dirs = {}
         self.store_dirs = {}                   # agent -> (path, state) for a mounted or live home
 
@@ -1715,7 +1719,36 @@ def _text_events(ts, source, fam, role, text, sid, foreign):
     return out
 
 
-def _claude_like(records, source, fam, ctx, sid, fmt, env, aux):
+_MASKED_EXIT = re.compile(r"\|\|\s*(?:true|:)\s*(?:$|[;)\n])")
+
+
+def _proven_prefix(cmd, out):
+    """Split a failed `A && echo MARK && B` at the last MARK found in the output: `&&` runs echo only after A succeeded."""
+    parts, cut = (cmd or "").split("&&"), 0
+    lines = {x.strip() for x in (out or "").split("\n")}
+    for k, p in enumerate(parts):
+        q = re.sub(r"\d?>&\d", "", p)
+        if q.count('"') % 2 or q.count("'") % 2 or re.search(r"[;|&\n]", q):
+            break                               # not a plain && chain from here on
+        m = re.match(r"""^\s*echo\s+(["']?)([\w .:-]+)\1\s*$""", p)
+        if m and k and m.group(2).strip() in lines:
+            cut = k
+    return ("&&".join(parts[:cut]).strip(), "&&".join(parts[cut:]).strip()) if cut else (None, cmd)
+
+
+def _tool_shell(ts, source, cmd, state, fam, out="", **kw):
+    """Events of one shell tool call, with the recorded result applied to the right part of the command."""
+    if kw.get("status") == "executed" and _MASKED_EXIT.search(cmd):
+        kw.update(status="unknown", reason="exit code hidden by '|| true'")
+    done, rest = _proven_prefix(cmd, out) if kw.get("status") == "attempt" else (None, cmd)
+    ev = []
+    if done:
+        ev = command_events(ts, source, done, state, fam, **dict(kw, status="executed", reason="a later step of the same && chain ran; "
+                                                                "the chain then ended with " + (kw.get("reason") or "an error")))
+    return ev + command_events(ts, source, rest, state, fam, **kw)
+
+
+def _claude_like(records, source, fam, ctx, sid, fmt, env, aux, vm=None):
     """Shared by Claude Code JSONL and Cowork: records are dicts with ts, role, content, cwd, msg, origin, raw."""
     results, foreign_cwd = {}, next((r["cwd"] for r in records if r.get("cwd")), None)
     for r in records:
@@ -1766,8 +1799,9 @@ def _claude_like(records, source, fam, ctx, sid, fmt, env, aux):
                     cmd = " ".join(map(str, cmd))
                 fpath = inp.get("file_path") or inp.get("notebook_path")
                 if cmd and name.lower() != "str_replace_based_edit_tool":
-                    st = ShellState(norm_path(r.get("cwd")), ctx.home)
-                    ev += command_events(ts, source, cmd, st, fam, **kw2)
+                    st = ShellState(norm_path(r.get("cwd")), ctx.home) if vm is None else ShellState(_VM_HOME, _VM_HOME)
+                    got = _tool_shell(ts, source, cmd, st, fam, _text_of(res.get("content")) if res else "", **kw2)
+                    ev += got if vm is None else _vm_to_host(got, vm)
                     if status != "executed":
                         ev.append(Event(ts, "agent", source, "proposal", _snippet(cmd), "tool call without a successful result",
                                         fam, status="proposed", command=cmd, **kw))
@@ -1777,6 +1811,9 @@ def _claude_like(records, source, fam, ctx, sid, fmt, env, aux):
                     full = norm_path(fpath, norm_path(r.get("cwd")), ctx.home)
                     ev.append(Event(ts, "agent", source, "create" if new else "content_modify", fpath, name + " tool", fam,
                                     paths=[full] if full else [], unresolved=[] if full else [fpath], **kw2))
+                elif vm is not None and _menu_action(name, res, ctx.home):
+                    act, path, note = _menu_action(name, res, ctx.home)
+                    ev.append(Event(ts, "agent", source, act, note, "GUI control by the agent", fam, paths=[path], command=note, **kw2))
                 else:
                     ev.append(Event(ts, "agent", source, "tool_call", _snippet(name + " " + str(fpath or ""), 160), "tool_use", fam,
                                     paths=[norm_path(fpath)] if fpath and norm_path(fpath) else [], **kw2))
@@ -1955,21 +1992,49 @@ def c_codex(dbs, files, rep, ctx, tmp):
     return ev
 
 
+def _ag_arg(v):
+    """transcript.jsonl stores each argument as a JSON string inside a string; transcript_full.jsonl stores it plainly."""
+    if not isinstance(v, str):
+        return ""
+    s = v.strip()
+    if len(s) > 1 and s[0] == s[-1] == '"':
+        try:
+            d = json.loads(s, strict=False)
+            return d.strip() if isinstance(d, str) else s
+        except ValueError:
+            pass
+    return s
+
+
+def _ag_sessions(files, rep):
+    """One record list per session: the same steps are stored in transcript_full, transcript and chunks."""
+    by = {}
+    for fp in files:
+        m = re.search(r"/brain/([^/]+)/", fp.replace("\\", "/"))
+        by.setdefault(m.group(1) if m else os.path.dirname(fp), []).append(fp)
+    rank = lambda p: (0 if os.path.basename(p) == "transcript_full.jsonl" else 1 if os.path.basename(p) == "transcript.jsonl" else 2, p)
+    for sid, fps in sorted(by.items()):
+        rows, seen = [], set()
+        for fp in sorted(fps, key=rank):
+            new = [r for r in _jsonl(fp, rep, "Antigravity") if isinstance(r, dict) and r.get("step_index") not in seen]
+            seen |= {r.get("step_index") for r in new}
+            rows += new
+        if rows:
+            rows.sort(key=lambda r: r["step_index"] if isinstance(r.get("step_index"), int) else 1 << 40)
+            yield os.path.basename(sid), rows
+
+
 def c_antigravity(files, rep, ctx):
     ev, n = [], 0
-    for fp in files:
-        rows = list(_jsonl(fp, rep, "Antigravity"))
-        if not rows:
-            continue
+    for sid, rows in _ag_sessions(files, rep):
         n += 1
-        unq = lambda v: v.strip().strip('"').strip() if isinstance(v, str) else ""
+        unq = _ag_arg
         calls = [tc for r in rows for tc in (r.get("tool_calls") or []) if isinstance(tc, dict)]
         blob = " ".join(json.dumps(tc.get("args") or {}, ensure_ascii=False).replace("\\\\", "\\") for tc in calls)
         m = re.search(r"/Users/[^/\s\"'\\]+|[A-Za-z]:[\\/]Users[\\/][^\\/\s\"']+", blob)
         cwd0 = next((unq((tc.get("args") or {}).get("Cwd")) for tc in calls if unq((tc.get("args") or {}).get("Cwd"))), None)
         hint = m.group(0) if m else cwd0
-        aux = ["BypassSandbox used"] if any((tc.get("args") or {}).get("BypassSandbox") for tc in calls) else []
-        sid = os.path.basename(os.path.dirname(fp)) + "/" + os.path.basename(fp)
+        aux = ["BypassSandbox used"] if any(str((tc.get("args") or {}).get("BypassSandbox")).strip('"').lower() == "true" for tc in calls) else []
         s = _session(ctx, "antigravity", sid, "Antigravity transcript JSONL (step_index records)",
                      {"models": sorted({r["model"] for r in rows if r.get("model")})}, hint, aux)
         fgn = s["foreign_host"]
@@ -2009,13 +2074,13 @@ def c_antigravity(files, rep, ctx):
                 kw = dict(session=sid, foreign=fgn, origin="agent", status=status, reason=reason, t0=t0, t1=t1)
                 cmd, tgt = unq(a.get("CommandLine") or a.get("command")), unq(a.get("TargetFile"))
                 if cmd:
-                    ev += command_events(ts, src, cmd, ShellState(norm_path(unq(a.get("Cwd")) or None), ctx.home), "antigravity", **kw)
+                    ev += _tool_shell(ts, src, cmd, ShellState(norm_path(unq(a.get("Cwd")) or None), ctx.home), "antigravity", out, **kw)
                     if status != "executed":
                         ev.append(Event(ts, "agent", src, "proposal", _snippet(cmd), "command without a successful result", "antigravity",
                                         status="proposed", command=cmd, session=sid, foreign=fgn))
                 elif tgt:
                     full = norm_path(tgt)
-                    ev.append(Event(ts, "agent", src, "create" if tc.get("name") == "write_to_file" and str(a.get("Overwrite")).lower() != "true"
+                    ev.append(Event(ts, "agent", src, "create" if tc.get("name") == "write_to_file" and _ag_arg(str(a.get("Overwrite"))).lower() != "true"
                                     else "content_modify", tgt, str(tc.get("name")), "antigravity", paths=[full] if full else [], **kw))
                 else:
                     ev.append(Event(ts, "agent", src, "tool_call", str(tc.get("name")), "tool_call", "antigravity", **kw))
@@ -2024,20 +2089,145 @@ def c_antigravity(files, rep, ctx):
     return ev
 
 
-def c_claude_chat(dirs, rep, ctx):
-    ev = []
+# Cowork commands run in a Linux VM. Folders shared from the Mac are mounted at /sessions/<id>/mnt/<folder name>.
+_VM_HOME = "/sessions/vm"
+_VM_MOUNT = re.compile(r"^/sessions/[^/]+/mnt/([^/]+)(/.*)?$")
+
+
+def _vm_grants(records):
+    """Folder name in the VM -> folder on the Mac, from recorded access grants."""
+    g = {}
+    for r in records:
+        for b in r["content"]:
+            if b.get("type") == "tool_result" and not b.get("is_error") and re.search(r"request_(?:folder_access|delete_permission|cowork_directory)$", str(b.get("name"))):
+                for p in re.findall(r'"(/(?:Users|Volumes)[^"]*)"', _text_of(b.get("content"))):
+                    p = norm_path(p)
+                    g.setdefault(p.rsplit("/", 1)[-1], p)
+    return g
+
+
+def _vm_to_host(events, grants):
+    """Rewrite VM paths to Mac paths. A path that exists only in the VM is not a Mac file action."""
+    out = []
+
+    def host(p):
+        if p and p.endswith("\u2026"):          # the store shortens long commands
+            return None
+        m = _VM_MOUNT.match(p or "")
+        if m:
+            return norm_path(grants[m.group(1)] + (m.group(2) or "")) if m.group(1) in grants else None
+        return p if (p or "").startswith(("/Users/", "/Volumes/")) else None
+    for e in events:
+        raw = list(e.paths)
+        e.paths = [h for h in map(host, raw) if h]
+        e.inputs = [h or i for h, i in ((host(i), i) for i in e.inputs)]
+        e.links = [(host(x), host(y)) for x, y in e.links if host(x) and host(y)]
+        if raw and not e.paths:
+            if any(_VM_MOUNT.match(p) or p.endswith("\u2026") for p in raw):
+                e.unresolved = list(e.unresolved) + raw
+            else:
+                e.action, e.detail = "tool_call", "path inside the agent's own VM"
+        out.append(e)
+    return out
+
+
+def _menu_action(name, res, home):
+    """(action, path, English note) for a Finder menu item the agent pressed, from the recorded result."""
+    if not res or res.get("is_error") or not name.endswith("app_menu"):
+        return None
+    m = re.match(r"Pressed Menu > <[^>]*>(\[.*\])</", _text_of(res.get("content")), re.S)
+    try:
+        items = json.loads(m.group(1)) if m else []
+    except ValueError:
+        return None
+    if not items:
+        return None
+    last, trail = str(items[-1]), " ".join(map(str, items[:-1]))
+    v = re.search("[\u2018\u201c'\"](.+?)[\u2019\u201d'\"]", last)
+    if v and re.search("^Eject\\b|\ucd94\ucd9c$", last):
+        return "volume_op", "/Volumes/" + norm_path("/" + v.group(1))[1:], "Finder menu: eject " + v.group(1)
+    if last in ("Clear Menu", "\uba54\ub274 \uc9c0\uc6b0\uae30") and re.search("Recent|\ucd5c\uadfc", trail):
+        what = "Recent Folders" if re.search("Folder|\ud3f4\ub354", trail) else "Recent Items"
+        return "mru_wipe", "Finder menu/" + what, "Finder menu: %s > Clear Menu" % what
+    return None
+
+
+def _cowork_trees(value):
+    """[(conversation id, message, time the copy was fetched)] from one record of the `trees` store."""
+    tree = value.get("tree") if isinstance(value, dict) else None
+    if not isinstance(tree, dict):
+        return []
+    conv = str(tree.get("conversationUuid") or value.get("conversationUuid") or tree.get("uuid") or value.get("uuid") or "unknown")
+    f = value.get("fetchedAt")
+    f = datetime.fromtimestamp(f / 1000, timezone.utc) if isinstance(f, (int, float)) else None
+    return [(conv, m, f) for m in tree.get("messages") or [] if isinstance(m, dict)]
+
+
+def cowork_export(path, rep):
+    """Messages from a JSON export of the IndexedDB records (derived file, made by another tool)."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            d = json.load(f)
+        return [x for db, stores in d["by_database"].items() if "claude-conversation-store" in db
+                for r in stores.get("trees") or [] for x in _cowork_trees(r.get("value"))]
+    except (OSError, ValueError, KeyError, AttributeError, TypeError) as e:
+        rep.blocked("Claude(Cowork) export", "%s: %s" % (type(e).__name__, str(e)[:80]))
+        return []
+
+
+def _cowork_records(msgs):
+    """Merge the stored copies of one conversation and give every tool block its own time span.
+    A message has one creation time, so spans come from neighbouring blocks, the next message and the fetch time."""
+    best, fetched = {}, {}
+    for i, (m, f) in enumerate(msgs):
+        k = m.get("uuid") or i
+        c = m.get("content")
+        c = [b for b in c if isinstance(b, dict)] if isinstance(c, list) else [{"type": "text", "text": c or ""}]
+        if k not in best or len(c) > len(best[k]["content"]):
+            best[k] = dict(m, content=c)
+        for b in c:
+            if b.get("type") == "tool_result" and f:
+                t = b.get("tool_use_id")
+                fetched[t] = min(f, fetched.get(t, f))
+    far = datetime.max.replace(tzinfo=timezone.utc)
+    ms = sorted(best.values(), key=lambda m: to_utc(m.get("created_at")) or far)
+    out = []
+    for i, m in enumerate(ms):
+        t = to_utc(m.get("created_at"))
+        nxt = next((x for x in (to_utc(q.get("created_at")) for q in ms[i + 1:]) if x), None)
+        for j, b in enumerate(m["content"]):
+            ts = max([t] + [x for x in (to_utc(q.get("stop_timestamp")) for q in m["content"][:j]) if x]) if t else None
+            if b.get("type") == "tool_result":
+                later = next((x for x in (to_utc(q.get("start_timestamp")) for q in m["content"][j + 1:]) if x), None)
+                ts = min([x for x in (later, nxt, fetched.get(b.get("tool_use_id"))) if x], default=ts)
+            out.append({"ts": ts, "role": "user" if m.get("sender") == "human" else "assistant", "content": [b], "cwd": None,
+                        "msg": m, "raw": m, "origin": None})
+    return out
+
+
+def c_claude_chat(dirs, rep, ctx, exports=()):
+    ev, recs, blobs = [], [], []
     for claude_dir in dirs:
         idb = os.path.join(claude_dir, "IndexedDB")
-        recs = cowork_messages(idb) if os.path.isdir(idb) else None
-        if recs:
-            by = {}
-            for conv, m in recs:
-                by.setdefault(conv, []).append({"ts": to_utc(m.get("created_at")), "role": "user" if m.get("sender") == "human" else "assistant",
-                                                "content": m.get("content"), "cwd": None, "msg": m, "raw": m, "origin": None})
-            for conv, rs in by.items():
-                ev += _claude_like(rs, "claude-chat.indexeddb", "claude-chat", ctx, conv, "Claude desktop IndexedDB conversation store", {}, [])
-            rep.ok("Claude(Cowork)", "%d conversation(s), %d events" % (len(by), len(ev)))
-            continue
+        got = cowork_messages(idb) if os.path.isdir(idb) else None
+        recs += got or []
+        if not got:
+            blobs.append(idb)
+    fmt = "Claude desktop IndexedDB conversation store"
+    if not recs:
+        for p in exports:
+            recs += cowork_export(p, rep)
+        fmt += " (read from a JSON export)"
+    if recs:
+        by = {}
+        for conv, m, f in recs:
+            by.setdefault(conv, []).append((m, f))
+        for conv, ms in sorted(by.items()):
+            rs = _cowork_records(ms)
+            ev += _claude_like(rs, "claude-chat.indexeddb", "claude-chat", ctx, conv, fmt, {}, [], vm=_vm_grants(rs))
+        rep.ok("Claude(Cowork)", "%d conversation(s), %d events%s" % (len(by), len(ev), " from a JSON export" if "export" in fmt else ""))
+        return ev
+    for idb in blobs:
         blob = b""
         for r, _d, fs in os.walk(idb):
             for f in fs:
@@ -2047,8 +2237,8 @@ def c_claude_chat(dirs, rep, ctx):
             continue
         # Raw text recovery: no execution result, no time. Such records can never confirm an actor.
         for cmd in _extract_cowork(blob):
-            ev += command_events(None, "claude-chat.indexeddb", cmd, ShellState(None, ctx.home), "claude-chat",
-                                 status="unknown", reason="recovered from raw bytes; no result", origin="agent", session="raw")
+            ev += _vm_to_host(command_events(None, "claude-chat.indexeddb", cmd, ShellState(None, _VM_HOME), "claude-chat", status="unknown",
+                                             reason="recovered from raw bytes; no result", origin="agent", session="raw"), {})
         rep.ok("Claude(Cowork) [raw text recovery]", len(ev))
     return ev
 
@@ -2151,6 +2341,8 @@ def _classify(p, s):
         s.trash_ds.append((p, None))
     elif re.match(r"thread_history.*\.sqlite$", n):
         s.codex_db.append(p)
+    elif re.search(r"indexeddb.*\.json$", n, re.I):
+        s.claude_chat_json.append(p)
     elif n.endswith(".jsonl"):
         try:
             with open(p, "r", encoding="utf-8", errors="replace") as f:
@@ -2227,7 +2419,7 @@ def _cowork_fetch_recs(ld, bd, heal_dir=None):
 
 
 def cowork_messages(idb_dir):
-    """[(conversation id, message dict)] from a copy of the IndexedDB folder, or None."""
+    """[(conversation id, message dict, fetch time)] from a copy of the IndexedDB folder, or None."""
     import shutil, tempfile
     try:
         import ccl_chromium_reader.ccl_chromium_indexeddb  # noqa: F401
@@ -2242,11 +2434,8 @@ def cowork_messages(idb_dir):
             bd, ubd = ld[:-len(".leveldb")] + ".blob", None
             if os.path.isdir(bd):
                 ubd = os.path.join(tmp, os.path.basename(bd)); shutil.copytree(bd, ubd)
-            for i, v in enumerate(_cowork_fetch_recs(uld, ubd, heal_dir=tmp) or []):
-                tree = v.get("tree") if isinstance(v, dict) else None
-                for m in (tree or {}).get("messages") or []:
-                    if isinstance(m, dict):
-                        out.append((str((tree or {}).get("uuid") or v.get("uuid") or i), m))
+            for v in _cowork_fetch_recs(uld, ubd, heal_dir=tmp) or []:
+                out += _cowork_trees(v)
         except Exception as e:
             _ccl_note("read failed: %s: %s" % (type(e).__name__, str(e)[:100]))
         finally:
@@ -3640,7 +3829,7 @@ def collect(src, home, rep, want=None, exclude=None):
         ev += c_codex(src.codex_db, src.codex_rollout, rep, ctx, tmp)
         ev += c_claude_code(src.claude_jsonl, rep, ctx)
         ev += c_antigravity(src.antigravity, rep, ctx)
-        ev += c_claude_chat(src.claude_chat, rep, ctx)
+        ev += c_claude_chat(src.claude_chat, rep, ctx, src.claude_chat_json)
         for a in SESSION_AGENTS:
             if not any(s["agent"] == a for s in ctx.sessions):
                 rep.missing(ACTOR_LABEL[a] + " sessions")

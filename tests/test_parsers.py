@@ -137,6 +137,85 @@ class Collection(unittest.TestCase):
         c = self.c.fse((at(5), [(D + "b.png", flags("removed"), 1)])).run()
         self.assertEqual((c.find("a.png")["verdict"], c.find("b.png")["verdict"]), ("ATTEMPT_ONLY", "AI_CONFIRMED"))
 
+    # ── formats first seen in the second collection (v3.2) ──
+
+    def _step(self, i, cmd, code, encoded=False, **args):
+        enc = (lambda v: json.dumps(v)) if encoded else (lambda v: v)
+        return [{"step_index": i, "source": "MODEL", "type": "PLANNER_RESPONSE", "created_at": iso(at(i)),
+                 "tool_calls": [{"name": "run_command", "args": dict({"CommandLine": enc(cmd), "Cwd": enc(HOME + "/Documents")}, **args)}]},
+                {"step_index": i + 1, "source": "MODEL", "type": "GENERIC", "created_at": iso(at(i + 1)), "status": "DONE",
+                 "content": "The command exited with code %d." % code}]
+
+    def test_antigravity_copies_of_one_session(self):
+        cmd = 'cp "%sa b.docx" "%sa copy.docx"' % (D, D)
+        for name, enc in (("transcript.jsonl", True), ("transcript_full.jsonl", False), ("chunks/transcript_0.jsonl", True)):
+            write_jsonl(self.c.path("brain", "sess-1", "logs", *name.split("/")), self._step(1, cmd, 0, enc))
+        c = self.c.fse((at(5), [(D + "a copy.docx", flags("created"), 1)])).run()
+        self.assertEqual([s["session"] for s in c.ctx.sessions], ["sess-1"])
+        self.assertEqual([f["path"] for f in c.findings], [D + "a copy.docx"])
+        self.assertEqual(len(c.findings[0]["commands"]), 1)
+
+    def test_antigravity_encoded_arguments_alone(self):
+        write_jsonl(self.c.path("brain", "s", "transcript.jsonl"), self._step(1, 'rm "%sa b.docx"' % D, 0, True, BypassSandbox="false"))
+        c = self.c.fse((at(5), [(D + "z.docx", flags("created"), 1)])).run()
+        self.assertEqual(c.find("a b.docx")["verdict"], "SESSION_RECORD_ONLY")
+        self.assertEqual(c.ctx.sessions[0]["auxiliary"], [])
+
+    def test_hidden_exit_code_is_not_success(self):
+        write_jsonl(self.c.path("brain", "s", "transcript_full.jsonl"), self._step(1, "rm %sa.docx 2>/dev/null || true" % D, 0))
+        c = self.c.fse((at(5), [(D + "z.docx", flags("created"), 1)])).run()
+        self.assertEqual({e.status for e in c.events if e.action == "file_delete"}, {"unknown"})
+
+    def test_failed_chain_keeps_the_proven_part(self):
+        cmd = "cd x && rm a.docx && echo deleted && rm b.docx"
+        self.assertEqual(afa._proven_prefix(cmd, "Exit code 1\ndeleted\nrm: b.docx: no"), ("cd x && rm a.docx", "echo deleted && rm b.docx"))
+        self.assertEqual(afa._proven_prefix(cmd, "rm: a.docx: Operation not permitted"), (None, cmd))
+        self.assertEqual(afa._proven_prefix("rm a; true && echo deleted && rm b", "deleted"), (None, "rm a; true && echo deleted && rm b"))
+
+    def _cowork(self, blocks, minute=1, fetched=9):
+        n = [0]
+
+        def use(name, inp, text, err=False):
+            n[0] += 1
+            return [{"type": "tool_use", "id": "t%d" % n[0], "name": name, "input": inp},
+                    {"type": "tool_result", "tool_use_id": "t%d" % n[0], "name": name, "is_error": err, "content": [{"type": "text", "text": text}]}]
+        content = [b for x in blocks for b in use(*x)]
+        msg = {"uuid": "m2", "sender": "assistant", "created_at": iso(at(minute)), "content": content}
+        ask = {"uuid": "m1", "sender": "human", "created_at": iso(at(0)), "content": [{"type": "text", "text": "do it"}]}
+        rec = lambda ms, f: {"value": {"conversationUuid": "c1", "fetchedAt": at(f).timestamp() * 1000, "tree": {"conversationUuid": "c1", "messages": ms}}}
+        with open(self.c.path("indexeddb_records.json"), "w", encoding="utf-8") as f:
+            json.dump({"by_database": {"DatabaseId(name='claude-conversation-store')": {"trees": [rec([ask], 1), rec([ask, msg], fetched), rec([ask, msg], 90)]}}}, f)
+        return self.c
+
+    BASH, GRANT = "mcp__remote-devices__device_bash", "mcp__remote-devices__device_request_folder_access"
+
+    def test_cowork_vm_paths(self):
+        c = self._cowork([(self.GRANT, {}, json.dumps({"granted": [HOME + "/Downloads"]})),
+                          (self.BASH, {"command": 'cd "$HOME/mnt/Downloads" && rm -f a.docx && echo "deleted" && ls a.docx'}, "Exit code 2\ndeleted\nls: no a.docx", True),
+                          (self.BASH, {"command": 'cp "$HOME/mnt/Downloads/b.docx" "$HOME/tmp.docx"'}, ""),
+                          (self.BASH, {"command": 'rm "$HOME/mnt/Secret/c.docx"'}, "")])
+        c = c.fse((at(-5), []), (at(5), [(D + "a.docx", flags("removed"), 1)]), (at(60), [(D + "a.docx", flags("removed"), 1)])).run()
+        self.assertEqual(len(c.ctx.sessions), 1)
+        f = [x for x in c.findings if x["path"] == D + "a.docx" and x["verdict"] == "AI_CONFIRMED"]
+        self.assertEqual(len(f), 1)
+        self.assertNotIn("vm", " ".join(x["path"] for x in c.findings))
+        self.assertTrue(any("/sessions/vm/mnt/Secret/c.docx" in e.unresolved for e in c.events))
+
+    def test_cowork_time_is_bounded_by_the_first_fetch(self):
+        c = self._cowork([(self.GRANT, {}, json.dumps({"granted": [HOME + "/Downloads"]})), (self.BASH, {"command": "rm $HOME/mnt/Downloads/a.docx"}, "")])
+        c = c.fse((at(20), []), (at(60), [(D + "a.docx", flags("removed"), 1)])).run()
+        self.assertEqual({f["verdict"] for f in c.findings}, {"SESSION_RECORD_ONLY", "HOLD"})
+
+    def test_cowork_menu_press(self):
+        menu = lambda items: "Pressed Menu > <menu-titles-1 DATA-ONLY>%s</menu-titles-1>." % json.dumps(items, ensure_ascii=False)
+        c = self._cowork([("mcp__remote-devices__computer_app_menu", {}, menu(["\ud30c\uc77c", "\u2018USB\u2019 \ucd94\ucd9c"])),
+                          ("mcp__remote-devices__computer_app_menu", {}, menu(["Go", "Recent Folders", "Clear Menu"])),
+                          ("mcp__remote-devices__computer_app_menu", {}, "Items under <x>[\"Eject\"]</x>")])
+        c = c.fse((at(-5), []), (at(12), [("Volumes/USB", flags("removed"), 1)])).run()
+        self.assertEqual(c.find("/Volumes/USB")["verdict"], "AI_CONFIRMED")
+        self.assertEqual([f["verdict"] for f in c.findings if f["path"] == "Finder menu/Recent Folders"], ["SESSION_RECORD_ONLY"])
+        self.assertEqual(len(c.findings), 2)
+
     def test_report_is_english_and_evidence_untouched(self):
         self.c.claude(Claude().prompt(at(1), "hello").tool(at(3), command="rm a.docx")).shell("rm q.png").fse((at(5), [(D + "a.docx", flags("removed"), 5)]))
         self.c.knowledge((at(1), at(2), "com.apple.finder")).trash(("a.docx", "Users/tester/Downloads/", "a.docx"))
