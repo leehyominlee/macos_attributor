@@ -1,0 +1,526 @@
+"""Groups evidence by path and time window and hands it to the rules."""
+from __future__ import annotations
+import fnmatch, re
+from datetime import timedelta
+
+from .config import ACTION_LABEL, ACTOR_LABEL, AF_ACTIONS, ALL_EXT, ARCHIVE_EXT, OFFICE_EXT, ext_of, kst_str
+from .paths import in_trash, is_glob
+from .context import AI_APPS, GUI_APPS, SESSION_FILE, SESSION_STORE, TERMINAL_APPS
+from .collect_os import _NOISE
+from .rules import RULESET, judge
+
+# ── file system episodes ──
+
+def _win(e):
+    return (e.t0, e.t1, None if e.t1 else e.detail)
+
+
+def _in_log(ctx, path, node, log):
+    return any(x.node == node and x.detail == log and "renamed" in x.flags for x in ctx.fse.get(path, []))
+
+
+def rename_peers(ctx, e):
+    """(previous path, next path) of a renamed record: same file node, renamed flag, same or adjacent log.
+
+    A peer in the adjacent log counts only when that log does not name this path too; otherwise the
+    rename belongs to the other log, and this record is an earlier change of the same file."""
+    prev = nxt = None
+    if e.node is None or "renamed" not in e.flags:
+        return prev, nxt
+    for o in ctx.nodes.get((e.node, e.target.startswith("/Volumes/")), []):
+        near = o.detail == e.detail or (e.t1 and (o.t1 == e.t0 or o.t0 == e.t1))
+        if o.target == e.target or not near:
+            continue
+        if o.detail != e.detail and (_in_log(ctx, e.target, e.node, o.detail) or _in_log(ctx, o.target, e.node, e.detail)):
+            continue
+        if (o.t1 or 0, o.eid) < (e.t1 or 0, e.eid) if (o.t1 and e.t1) else o.eid < e.eid:
+            prev = o.target
+        elif nxt is None:
+            nxt = o.target
+    return prev, nxt
+
+
+_TEMPISH = re.compile(r"\.download/|/~\$|/\.~lock|\.tmp$|\.sb-|/\.dat\.|\.crdownload$|/\.TemporaryItems/|\(A Document Being Saved|/zi[A-Za-z0-9]{6}$")
+_DOWNLOAD = re.compile(r"\.download/|\.crdownload$")
+
+
+def lock_file(path):
+    """Office owner files: ~$name, or ~$ in place of the first two characters for longer names."""
+    d, n = path.rsplit("/", 1)
+    return [d + "/~$" + n, d + "/~$" + n[2:]]
+
+
+def replaced_by_save(ctx, g):
+    """Office saved the document: its owner file exists in the same window and a file node never seen
+    before took over the path. The owner file alone only shows that the document was opened."""
+    if ext_of(g["path"]) not in OFFICE_EXT:
+        return None
+    lock = next((q for q in lock_file(g["path"]) if any(_win(x) == (g["t0"], g["t1"], None if g["t1"] else g["log"])
+                                                        for x in ctx.fse.get(q, []))), None)
+    if not lock:
+        return None
+    ev = ctx.fse[g["path"]]
+    for e in g["events"]:
+        i = ev.index(e)
+        earlier = [x for x in ev[:i] if x.node != e.node]
+        seen = any(x.node == e.node for x in ev[:i])
+        if e.node is None or "renamed" not in e.flags or "cloned" in e.flags or seen or not earlier:
+            continue
+        prev, nxt = rename_peers(ctx, e)
+        if (prev and not _TEMPISH.search(prev)) or (prev and _DOWNLOAD.search(prev)):
+            continue                            # an existing file or a download was moved here
+        if nxt and "inode_meta_mod" not in e.flags:
+            continue                            # an older file leaving this path
+        return lock
+    return None
+
+
+def path_groups(ctx, path):
+    """FSEvents of one path grouped per log window, in time order."""
+    out = {}
+    for e in ctx.fse.get(path, []):
+        g = out.setdefault(_win(e), {"path": path, "t0": e.t0, "t1": e.t1, "log": e.detail, "flags": set(),
+                                     "to": None, "from": None, "moves": [], "open_rename": False, "events": []})
+        g["flags"] |= set(e.flags); g["events"].append(e)
+        p, n = rename_peers(ctx, e)
+        g["from"], g["to"] = p or g["from"], n or g["to"]
+        if n:
+            g["moves"].append(n)
+        if "renamed" in e.flags and not n and not p:
+            g["open_rename"] = True             # renamed, other side unknown
+        if p and _TEMPISH.search(p) and not _DOWNLOAD.search(p):
+            g["swapped_in"] = p                 # written under a temporary name, then renamed to this path
+    for g in out.values():
+        g["saved_with"] = replaced_by_save(ctx, g)
+        trash = [m for m in g["moves"] if in_trash(m)]
+        if trash and not in_trash(path):
+            g["to"] = trash[-1]
+    return list(out.values())
+
+
+def observed_actions(g):
+    """Actions an FSEvents group shows by itself."""
+    f, acts = g["flags"], []
+    if re.fullmatch(r"/Volumes/[^/]+", g["path"]):
+        return ["volume_op"] if "is_dir" in f and f & {"removed", "unmount"} else []
+    if "is_dir" in f and "is_file" not in f:
+        return ["file_delete"] if "removed" in f else []
+    to, fr, swapped = g["to"], g["from"], g.get("swapped_in")
+    for m in g["moves"]:
+        a = "trash" if in_trash(m) and not in_trash(g["path"]) else "file_move"
+        if not _TEMPISH.search(m) and a not in acts:
+            acts.append(a)
+    if "removed" in f and not swapped:          # a swapped-in file replaces the removed one
+        acts.append("trash_empty" if in_trash(g["path"]) else "file_delete")
+    if in_trash(g["path"]):
+        return [a for a in acts if a != "file_move" or not in_trash(to or "")]
+    is_archive = ext_of(g["path"]) in ARCHIVE_EXT
+    if is_archive and "created" in f and "cloned" not in f and not (fr and _DOWNLOAD.search(fr)):
+        acts.append("archive")
+    elif swapped or g.get("saved_with"):
+        acts.append("content_modify")           # atomic save through a temporary file
+    elif "renamed" in f and not to and not fr:
+        acts.append("content_modify" if len({e.node for e in g["events"]}) > 1 else "file_move")
+    if "modified" in f and "created" not in f and not is_archive and "content_modify" not in acts:
+        acts.append("content_modify")
+    if "cloned" in f and "created" in f:
+        acts.append("file_copy")
+    return acts
+
+
+def compatible(action, g):
+    """Do the flags of this group fit the action?"""
+    f = g["flags"]
+    if action in ("file_delete", "secure_delete", "trash_empty"):
+        return "removed" in f
+    if action == "trash":
+        return any(in_trash(m) for m in g["moves"]) or (not g["moves"] and g["open_rename"])
+    if action == "file_move":                  # a file that only arrived here was not moved away
+        return bool(g["moves"]) or g["open_rename"]
+    if action in ("file_copy", "create", "archive"):
+        return bool(f & {"created", "cloned", "folder_created", "renamed", "modified"})
+    if action == "content_modify":
+        return bool(f & {"modified", "renamed", "created", "exchanged"})
+    if action == "timestamp_change":
+        return "inode_meta_mod" in f
+    if action == "mru_wipe":                   # ordinary list updates also set renamed/modified
+        return "removed" in f or bool(g["to"] and in_trash(g["to"]))
+    if action == "volume_op":
+        return bool(f & {"mount", "unmount", "removed"})
+    return False
+
+
+def final_state(ctx, path):
+    if "fsevents" not in ctx.available:
+        return "unknown (FSEvents not collected)"
+    es = ctx.fse.get(path, [])
+    if not es:
+        return "no FSEvents record for this path"
+    e = es[-1]
+    _p, nxt = rename_peers(ctx, e)
+    if "renamed" in e.flags and nxt and "removed" not in e.flags:
+        return "absent: renamed to %s" % nxt
+    if "removed" in e.flags:
+        return "removed (created and removed in the same log; order unknown)" if "created" in e.flags else "absent: removed"
+    return "present in the last record (%s)" % ", ".join(x for x in e.flags if x not in ("is_file", "is_dir"))
+
+
+def linked_paths(ctx, path, links=()):
+    """Paths the same file had before and after, from commands and from FSEvents node IDs."""
+    out = []
+    for a, b in links:
+        out += [a, b]
+    for e in ctx.fse.get(path, []):
+        if e.node is None:
+            continue
+        out += [o.target for o in ctx.nodes.get((e.node, path.startswith("/Volumes/")), [])
+                if "renamed" in e.flags or "removed" in e.flags]
+    return [p for p in dict.fromkeys(out) if p != path and not _TEMPISH.search(p)]
+
+
+def _overlap(a0, a1, b0, b1, slack=2):
+    """Half-open log windows overlap a time span. ZIP/DOS times have 2-second resolution."""
+    if a0 is None or b1 is None:
+        return False
+    s = timedelta(seconds=slack)
+    return a0 <= b1 + s and (b0 is None or (a1 or a0) > b0 - s)
+
+
+def _norm_cmd(c):
+    return re.sub(r"\s+", " ", (c or "").strip().rstrip(";"))
+
+
+def session_deletion_signs(ctx, events):
+    have = {s["session"] for s in ctx.sessions}
+    signs = []
+    for path, es in ctx.fse.items():
+        fam = next((f for f, rx in SESSION_FILE if rx.search(path)), None)
+        if not fam or ctx.is_foreign(path) or any(h and h in path for h in have):
+            continue
+        e, nxt = es[-1], rename_peers(ctx, es[-1])[1]
+        gone = ("removed" in e.flags and "created" not in e.flags) or (
+            nxt and "renamed" in e.flags and not any(rx.search(nxt) for _f, rx in SESSION_FILE))
+        if gone:
+            signs.append("%s session file removed (%s, by %s KST; automatic cleanup is possible)"
+                         % (ACTOR_LABEL[fam], path, kst_str(e.t1) or "unknown time"))
+    for e in events:
+        if e.action in ("file_delete", "secure_delete", "trash", "file_move") and not e.foreign and e.status != "attempt":
+            for p in e.paths:
+                if any(rx.search(p) for _f, rx in SESSION_STORE):
+                    signs.append("command removing a session store: %s" % e.target[:120])
+    return sorted(set(signs))
+
+
+def finalize_context(ctx, events, sources):
+    for s in ctx.sessions:
+        if not s["foreign_host"] and s["cwd"]:
+            ctx.collected[s["agent"]] = "session files parsed"
+    for fam, (d, state) in sources.store_dirs.items():
+        if state == "readable":
+            ctx.collected.setdefault(fam, "session store readable")
+        elif state == "unreadable":
+            ctx.presence.setdefault(fam, "session store exists but is unreadable")
+    ctx.deleted = session_deletion_signs(ctx, events)
+
+
+def attribute(events, ctx):
+    """Build one finding per (path, action, event window) and judge it."""
+    claims, office, sfl, proposals, unresolved_agent = {}, {}, {}, [], []
+    agent_paths = {}
+    for e in events:
+        if e.foreign:
+            continue
+        if e.source == "os.office_bookmark":
+            office.setdefault(e.target, []).append(e)
+        elif e.source == "os.sharedfilelist":
+            sfl.setdefault(e.target, []).append(e)
+        elif e.action == "proposal":
+            proposals.append(e)
+        if e.action not in AF_ACTIONS or e.source in ("os.trash_origin",):
+            continue
+        if e.layer == "agent" and e.origin == "agent":
+            for p in e.paths + [x for l in e.links for x in l]:
+                agent_paths.setdefault(p, []).append(e)
+            if e.only_if and e.only_if != "-type l":    # may have removed any match: an agent record for each of them
+                for p in e.paths:
+                    for q in ctx.fse:
+                        if q != p and fnmatch.fnmatchcase(q, p):
+                            agent_paths.setdefault(q, []).append(e)
+            if e.unresolved:
+                unresolved_agent.append(e)
+        for p in e.paths:
+            hits = [p]
+            if is_glob(p) and not e.only_if:
+                need = {"f": "is_file", "d": "is_dir"}.get(e.file_type)
+                hits = [q for q, es in ctx.fse.items() if fnmatch.fnmatchcase(q, p) and not _TEMPISH.search(q)
+                        and (need is None or any(need in x.flags for x in es))] or [p]
+            for q in hits:
+                claims.setdefault((q, e.action), []).append(e)
+
+    cache = {}
+
+    def groups(p):
+        if p not in cache:
+            cache[p] = path_groups(ctx, p)
+        return cache[p]
+
+    units, covered = [], set()
+
+    def unit(path, action, g=None):
+        u = {"path": path, "action": action, "g": g, "claims": [], "candidates": [], "cli_ambiguous": [], "origin": []}
+        units.append(u)
+        if g:
+            covered.add((path, _win_key(g), _family(action)))
+        return u
+
+    for (path, action), cs in sorted(claims.items(), key=lambda kv: kv[0]):
+        wins = [g for g in groups(path) if compatible(action, g)]
+        if action == "volume_op" and all(re.search(r"\b(eject|unmount\w*|umount|detach)\b", c.command or "") for c in cs):
+            wins = [g for g in wins if g["flags"] & {"removed", "unmount"}]
+        by, loose = {}, None
+        timed = [c for c in cs if c.ts]
+        untimed = [c for c in cs if not c.ts]
+        for c in timed:
+            g = next((g for g in wins if _overlap(c.t0 or c.ts, c.t1 or c.ts, g["t0"], g["t1"])), None)
+            if g is None:
+                loose = loose or unit(path, action)
+                loose["claims"].append(c)
+            else:
+                k = _win_key(g)
+                by[k] = by.get(k) or unit(path, action, g)
+                by[k]["claims"].append(c)
+        shells = [c for c in untimed if c.layer == "os"]
+        raws = [c for c in untimed if c.layer != "os"]
+        if shells:
+            busy = {k for k, u in by.items() if any(c.origin == "agent" and c.status == "executed" for c in u["claims"])}
+            free = [g for g in wins if _win_key(g) not in busy]
+            if len(free) == 1:
+                k = _win_key(free[0])
+                u = by[k] = by.get(k) or unit(path, action, free[0])
+            elif len(free) > 1:
+                u = unit(path, action)
+                u["candidates"] = free
+            else:
+                rivals = [x for x in list(by.values()) + ([loose] if loose else [])]
+                u = rivals[-1] if rivals else unit(path, action)
+            u["claims"] += shells
+        for c in raws:
+            u = loose or (list(by.values()) or [None])[-1]
+            if u is None:
+                u = loose = unit(path, action)
+            u["claims"].append(c)
+
+    ambiguous = [(u["path"], u["action"], {_win_key(g) for g in u["candidates"]}, u) for u in units if u["candidates"]]
+    for path in sorted(ctx.fse):
+        volume = re.fullmatch(r"/Volumes/[^/]+", path)
+        if (ext_of(path) not in ALL_EXT and not volume) or _TEMPISH.search(path) or not path.startswith(("/Users/", "/Volumes/")) or _NOISE.search(path):
+            continue
+        for g in groups(path):
+            for a in observed_actions(g):
+                k = _win_key(g)
+                if (path, k, _family(a)) in covered:
+                    continue
+                if any(cu["g"] and _win_key(cu["g"]) == k and path.startswith(cu["path"] + "/") and _family(cu["action"]) == _family(a)
+                       for cu in units if cu["claims"]):
+                    continue                    # part of a folder-level operation already reported
+                u = unit(path, a, g)
+                u["cli_ambiguous"] = [c for p, act, ks, au in ambiguous if p == path and _family(act) == _family(a) and k in ks
+                                      for c in au["claims"]]
+    for e in events:
+        if e.source != "os.trash_origin":
+            continue
+        path, dst = e.links[0]
+        same = [u for u in units if u["path"] == path and u["action"] == "trash"]
+        exact = [u for u in same if u["g"] and u["g"]["to"] == dst] or [u for u in same if any((path, dst) in c.links for c in u["claims"])]
+        u = exact[-1] if exact else same[0] if len(same) == 1 else unit(path, "trash")
+        u["origin"].append(e)
+
+    una = {"fsevents", "shell_history", "office_bookmark", "knowledgeC", "trash_origin", "tcc"} - ctx.available
+    missing_stores = ["%s was used on this host (%s) but its session store was not collected" % (ACTOR_LABEL[a], why)
+                      for a, why in sorted(ctx.presence.items()) if a not in ctx.collected]
+    units = [x for u in units for x in split_by_agent(u)]
+    findings, shared = [], {}
+    for u in units:
+        if u["g"]:
+            for c in u["claims"]:
+                k = (ACTOR_LABEL.get(c.actor_family, "User (shell)") if c.origin != "human" else "User", ACTION_LABEL[u["action"]], c.status)
+                shared.setdefault((u["path"], _win_key(u["g"])), {}).setdefault(k, set()).add(kst_str(c.ts))
+    ctx.idle_sessions = uncollected_session_activity(ctx)
+    for u in units:
+        u["shared"] = shared.get((u["path"], _win_key(u["g"])), {}) if u["g"] else {}
+        findings.append(_judge_unit(u, ctx, office, sfl, proposals, unresolved_agent, agent_paths, una, missing_stores))
+    findings.sort(key=lambda r: (r["path"], r["window"][1] or r["time"] or "", r["action"], r["time"] or ""))
+    return findings
+
+
+def split_by_agent(u):
+    """Separate findings for agents that each recorded the same action on one path in one window: they acted
+    independently, not together. Units that also hold user records stay whole, so that R5 and R7b see all of them."""
+    fams = sorted({c.actor_family or "" for c in u["claims"]})
+    if len(fams) < 2 or any(c.layer != "agent" or c.origin != "agent" for c in u["claims"]):
+        return [u]
+    return [dict(u, claims=[c for c in u["claims"] if (c.actor_family or "") == f]) for f in fams]
+
+
+def uncollected_session_activity(ctx):
+    """{FSEvents window: agents} for session files that changed but are not part of the collection."""
+    have, out = [s["session"] for s in ctx.sessions if s["session"]], {}
+    for path, es in ctx.fse.items():
+        fam = next((f for f, rx in SESSION_FILE if rx.search(path)), None)
+        if fam and not ctx.is_foreign(path) and not any(h in path for h in have):
+            for e in es:
+                if set(e.flags) & {"created", "modified"}:
+                    out.setdefault((e.t0, e.t1), set()).add(ACTOR_LABEL[fam])
+    return out
+
+
+def window_company(u, ctx):
+    """What else happened to the same path, or could have, inside the FSEvents window of a claimed action."""
+    g, out = u["g"], []
+    if not g or not u["claims"] or not g["t1"]:
+        return out
+    trash = [m for m in g["moves"] if in_trash(m)]
+    if trash and u["action"] != "trash":
+        out.append("the path was moved to the Trash (%s)" % ", ".join(m.rsplit("/", 1)[-1] for m in dict.fromkeys(trash)))
+    if any(_DOWNLOAD.search(rename_peers(ctx, e)[0] or "") for e in g["events"]):
+        out.append("a browser download was saved to the path")
+    mine = {ACTOR_LABEL.get(c.actor_family, "User (shell)") if c.origin != "human" else "User" for c in u["claims"]}
+    for (who, act, st), times in sorted(u.get("shared", {}).items()):
+        if who not in mine:
+            out.append("%s also recorded: %s (%s%s)" % (who, act, st, "".join(", " + t for t in sorted(x for x in times if x))))
+    idle = sorted(ctx.idle_sessions.get((g["t0"], g["t1"]), set()))
+    if idle:
+        out.append("session files not in the collection were written: " + ", ".join(idle))
+    return out
+
+
+def _win_key(g):
+    return (g["t0"], g["t1"], g["log"])
+
+
+def _family(a):
+    if a in ("file_delete", "secure_delete", "trash_empty", "mru_wipe"):
+        return "delete"
+    return "create" if a in ("create", "archive", "file_copy") else a
+
+
+def _focus_summary(ctx, t0, t1):
+    """Seconds of foreground use per class inside a window."""
+    tot, gui = {}, {}
+    if t0 is None or t1 is None:
+        return tot, gui
+    for a, b, app in ctx.focus:
+        if a > t1 or b < t0:
+            continue
+        s = max((min(b, t1) - max(a, t0)).total_seconds(), 0)
+        al = app.lower()
+        cls = "GUI" if al in GUI_APPS else "Terminal" if al in TERMINAL_APPS else "AI app" if al in AI_APPS else None
+        if cls:
+            tot[cls] = tot.get(cls, 0) + s
+            if cls == "GUI":
+                gui[app] = gui.get(app, 0) + s
+    return tot, gui
+
+
+_TCC_FOLDER = {"Downloads": "kTCCServiceSystemPolicyDownloadsFolder", "Desktop": "kTCCServiceSystemPolicyDesktopFolder",
+               "Documents": "kTCCServiceSystemPolicyDocumentsFolder"}
+
+
+def _judge_unit(u, ctx, office, sfl, proposals, unresolved_agent, agent_paths, una, missing_stores):
+    path, action, g, cs = u["path"], u["action"], u["g"], u["claims"]
+    links = [l for c in cs for l in c.links if path in l] + [tuple(e.links[0]) for e in u["origin"]]
+    if g:
+        links += [(path, m) for m in g["moves"]]
+    if g and g["from"] and not _TEMPISH.search(g["from"]):
+        links.append((g["from"], path))
+    links = list(dict.fromkeys(tuple(l) for l in links))
+    others = linked_paths(ctx, path, links)
+    ag = [c for c in cs if c.layer == "agent" and c.origin == "agent"]
+    ex, at, un = ([c for c in ag if c.status == s] for s in ("executed", "attempt", "unknown"))
+    human = [c for c in cs if c.layer == "agent" and c.origin == "human"]
+    unrec = [c for c in cs if c.origin == "unrecorded"]
+    seen = any(path in x for x in (ctx.fse, office, sfl)) or bool(u["origin"])
+    shell_all = [c for c in cs if c.layer == "os"]
+    shell = [c for c in shell_all if seen or c.path_basis != "cwd inferred"]
+    desc = lambda c: "%s%s `%s`" % (ACTOR_LABEL.get(c.actor_family, "zsh"), " " + kst_str(c.ts) if c.ts else "", c.target[:110])
+    window = "%s ~ %s KST%s" % (kst_str(g["t0"]) or "?", kst_str(g["t1"]),
+                               " (%d min)" % round((g["t1"] - g["t0"]).total_seconds() / 60) if g["t0"] else "") if g and g["t1"] else "no usable time window"
+    flags = sorted(g["flags"] - {"is_file", "is_dir"}) if g else []
+    fse_d = ["%s, %s [%s]" % (window, g["log"], ", ".join(flags))] if g else []
+    match = [p for c in human + shell for p in proposals if _norm_cmd(p.command) == _norm_cmd(c.command)
+             and (c.ts is None or p.ts is None or p.ts <= c.ts) and (c.layer == "os" or p.session == c.session)]
+    related = [path] + [x for l in links for x in l if x != path]
+    bm = [b for p in dict.fromkeys(related) for b in office.get(p, [])]
+    tot, gui = _focus_summary(ctx, g["t0"], g["t1"]) if g else ({}, {})
+    base = path.rsplit("/", 1)[-1]
+    rec = [desc(c) for p in dict.fromkeys(related) for c in agent_paths.get(p, [])]
+    rec += ["unresolved agent command mentions this name: `%s`" % e.target[:100] for e in unresolved_agent if base in (e.command or "")]
+    ev = {
+        "agent_exec": [desc(c) for c in ex], "agent_unknown": [desc(c) for c in un], "agent_attempt": [desc(c) for c in at],
+        "agent_fse": fse_d if ex and g and g["t1"] else [], "fse": fse_d, "shell_cmd": [desc(c) for c in shell],
+        "office": ["%s, last used %s KST" % (b.detail, kst_str(b.ts) or "unknown") for b in bm],
+        "gui_focus": ["%s %ds within %s" % (a, s, window) for a, s in sorted(gui.items(), key=lambda x: -x[1])],
+        "trash_origin": ["%s from %s" % (e.links[0][1], e.links[0][0]) for e in u["origin"]],
+        "human_exec": [desc(c) for c in human], "proposal": [desc(p) for p in match[:3]],
+        "agent_record": rec, "session_deleted": ctx.deleted, "sessions_uncollected": missing_stores,
+        "cli_ambiguous": [desc(c) for c in u["cli_ambiguous"]], "agents": [c.actor_family for c in ag],
+        "proposer": match[0].actor_family if match else None, "unavailable": una,
+    }
+    r = judge(ev)
+    aux, notes = [], []
+    if tot:
+        aux.append("knowledgeC activity in the window: " + ", ".join("%s %ds" % (k, v) for k, v in sorted(tot.items())))
+    if path in sfl:
+        aux.append("listed in macOS recent documents")
+    svc = next((s for k, s in _TCC_FOLDER.items() if "/%s/" % k in path), None)
+    grant = sorted({c for s, c, ok in ctx.tcc if ok and s in (svc, "kTCCServiceSystemPolicyAllFiles")})
+    if grant:
+        aux.append("TCC access granted to: " + ", ".join(grant[:6]))
+    if len(shell) > 1:
+        notes.append("command appears %d times in the history; its success is not recorded there" % len(shell))
+    if u["candidates"]:
+        notes.append("history has no timestamps; %d FSEvents windows fit: %s" % (len(u["candidates"]), "; ".join(
+            "~%s KST%s" % (kst_str(c["t1"]) or "?", " (Terminal in focus)" if _focus_summary(ctx, c["t0"], c["t1"])[0].get("Terminal") else "")
+            for c in u["candidates"])))
+    if shell and not g and not u["candidates"]:
+        notes.append("no FSEvents record fits the command; whether it took effect is not established")
+    if len(shell) < len(shell_all):
+        notes.append("shell command `%s` found, but its full path rests on an inferred working directory and no other artifact names it; "
+                     "not used for R3" % shell_all[0].target[:110])
+    if any(c.path_basis == "cwd inferred" for c in shell):
+        notes.append("relative path resolved from an inferred working directory")
+    if u["cli_ambiguous"]:
+        notes.append("an untimed shell command may explain this event: " + ev["cli_ambiguous"][0])
+    state = final_state(ctx, path)
+    if g and g.get("saved_with") and action == "content_modify":
+        notes.append("Office owner file in the same window: %s; the saved value is not recorded" % g["saved_with"])
+    if not cs and action == "volume_op":
+        notes.append("the volume disappeared; ejecting, unplugging and shutdown leave the same record")
+    if not cs and action == "archive":
+        notes.append("an archive file was created; the tool and its contents are not recorded")
+    mixed = window_company(u, ctx)
+    if mixed:
+        notes.append("WARNING mixed window: %s. FSEvents give no separate times, so they do not show which actor made this change" % "; ".join(mixed))
+    cond = next((c.only_if for c in cs if c.only_if), None)
+    if cond:
+        notes.append("`find` removes only files that meet its conditions (%s); the matching files are not recorded" % cond)
+    if at:
+        notes.append("recorded result: " + at[0].reason)
+        notes.append("FSEvents show a matching change in the same window despite the failure; its executor is not established" if g
+                     else "no matching change in the attempt window; final state: " + state)
+    if unrec:
+        notes.append("user-run command block without an origin field; not counted as origin:human")
+    if ex and not g and "fsevents" in ctx.available:
+        rng = [x.t1 for es in ctx.fse.values() for x in es[-1:] if x.t1]
+        last = max(rng) if rng else None
+        if last and ex[-1].ts and ex[-1].ts > last:
+            notes.append("the execution is later than the last FSEvents log (%s KST)" % kst_str(last))
+    iso = lambda t: t.isoformat() if t else None
+    ts = max((c.ts for c in cs if c.ts), default=None)
+    r.update({"path": path, "linked_paths": others, "renames": [list(l) for l in links], "action": action,
+              "action_label": ACTION_LABEL[action], "time": iso(ts), "time_kst": kst_str(ts),
+              "window": [iso(g["t0"]), iso(g["t1"])] if g else [None, None], "window_kst": window if g else "",
+              "inputs": sorted({i for c in cs for i in c.inputs}), "commands": list(dict.fromkeys(c.target for c in cs)),
+              "final_state": state, "auxiliary": aux, "notes": notes, "mixed_window": mixed, "ruleset": RULESET,
+              "refusal_present": any(c.reason and c.reason.startswith("blocked") for c in at)})
+    return r

@@ -3,7 +3,14 @@ import gzip, json, os, plistlib, sqlite3, struct, sys, zipfile
 from datetime import datetime, timedelta, timezone
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-import afa_live_v3 as afa  # noqa: E402
+if os.environ.get("AFA_SOURCE") == "modules":  # test the modules in afa/ instead of the generated file
+    import importlib, types
+    import build
+    afa = types.SimpleNamespace()
+    for _m in build.ORDER:
+        vars(afa).update({k: v for k, v in vars(importlib.import_module("afa." + _m)).items() if not k.startswith("__")})
+else:
+    import afa_live_v3 as afa  # noqa: E402
 
 HOME = "/Users/tester"
 T0 = datetime(2026, 10, 20, 3, 0, 0, tzinfo=timezone.utc)
