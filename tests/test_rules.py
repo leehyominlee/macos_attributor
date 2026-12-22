@@ -216,6 +216,38 @@ class EndToEnd(Base):
         self.verdict(f, "ATTEMPT_ONLY", "R9")
         self.assertTrue(any("despite the failure" in n for n in f["notes"]))
 
+    def test_find_with_unevaluated_condition(self):
+        s = Claude().tool(at(3), command="find ~/Downloads/x -type l -delete")
+        c = self.case().claude(s).fse((at(5), [(D + "x/a.docx", flags("created"), 5)])).run()
+        self.assertEqual([(f["path"], f["verdict"]) for f in c.findings if f["action"] == "file_delete"], [(D + "x/*", "SESSION_RECORD_ONLY")])
+
+    def test_find_type_f_skips_folders(self):
+        s = Claude().tool(at(3), command="find ~/Downloads/x -type f -delete")
+        c = self.case().claude(s).fse((at(5), [(D + "x/a.docx", flags("removed"), 5), (D + "x/sub", flags("folder_created", "is_dir"), 6)])).run()
+        self.assertEqual([(f["path"], f["verdict"]) for f in c.findings if f["action"] == "file_delete"], [(D + "x/a.docx", "AI_CONFIRMED")])
+
+    def test_conditional_find_still_blocks_gui(self):
+        def build(cond):
+            c = self.case().office((D + "x/a.docx", at(4))).fse((at(5), [(D + "x/a.docx", flags("removed"), 5)]))
+            return c.claude(Claude().tool(at(3), command="find ~/Downloads/x %s -delete" % cond)).run().find("x/a.docx", "file_delete")
+        self.assertNotEqual(build("-mtime +1")["verdict"], "USER_GUI_CONFIRMED")
+        self.verdict(build("-type l"), "USER_GUI_CONFIRMED", "R4")
+
+    def test_mixed_window_warning_keeps_the_verdict(self):
+        s = Claude().tool(at(3), command="touch -t 202601010000 a.docx")
+        plain = [(D + "a.docx", flags("inode_meta_mod"), 5)]
+        f = self.case().claude(s).fse((at(5), plain)).run().find("a.docx", "timestamp_change")
+        self.verdict(f, "AI_CONFIRMED", "R1"); self.assertEqual(f["mixed_window"], [])
+        roll = HOME + "/.codex/sessions/2026/10/20/rollout-x.jsonl"
+        extra = {"Trash": [(D + "a.docx", flags("renamed"), 7), (HOME + "/.Trash/a.docx", flags("renamed"), 7)],
+                 "ChatGPT(Codex)": [(roll, flags("modified"), 8)]}
+        for word, recs in extra.items():
+            with self.subTest(word):
+                f = self.case().claude(s).fse((at(5), plain + recs)).run().find("a.docx", "timestamp_change")
+                self.verdict(f, "AI_CONFIRMED", "R1")
+                self.assertTrue(any(word in m for m in f["mixed_window"]), f["mixed_window"])
+                self.assertTrue(any("mixed window" in n for n in f["notes"]))
+
     def test_R3_inferred_path_needs_another_artifact(self):
         c = self.case().shell("rm q.docx").run()
         self.verdict(c.find(HOME + "/q.docx"), "HOLD", "R7a")

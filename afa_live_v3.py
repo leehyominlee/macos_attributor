@@ -14,7 +14,7 @@ import argparse, fnmatch, glob, json, os, plistlib, posixpath, re, sqlite3, stru
 from datetime import datetime, timedelta, timezone
 from urllib.parse import unquote
 
-VERSION = "3.2"
+VERSION = "3.3"
 KST = 9 * 3600
 DISPLAY_TZ = timezone(timedelta(seconds=KST))
 
@@ -150,11 +150,12 @@ class Event:
     """One record. status: executed | attempt | unknown | proposed | observed."""
     __slots__ = ("ts", "t0", "t1", "layer", "source", "action", "target", "detail", "actor_family", "paths",
                  "inputs", "links", "status", "origin", "reason", "session", "foreign", "unresolved",
-                 "path_basis", "command", "node", "flags", "eid", "count")
+                 "path_basis", "command", "node", "flags", "eid", "count", "only_if", "file_type")
 
     def __init__(self, ts, layer, source, action, target="", detail="", actor_family=None, **kw):
         self.ts, self.layer, self.source, self.action = ts, layer, source, action
         self.target, self.detail, self.actor_family = target, detail, actor_family
+        self.only_if = self.file_type = None    # `find` conditions that were not evaluated; f or d
         self.t0 = self.t1 = self.reason = self.session = self.origin = self.node = self.eid = None
         self.paths, self.inputs, self.links, self.unresolved, self.flags = [], [], [], [], ()
         self.status, self.path_basis, self.command, self.foreign, self.count = "observed", "explicit", "", False, 1
@@ -179,7 +180,7 @@ def shell_split(cmd):
     stmts, words, redirs, cur = [], [], [], None
     pending, here = [], None
     i, n = 0, len(cmd)
-    want = None
+    want, chain = None, 0
 
     def flush():
         nonlocal cur, want
@@ -197,7 +198,7 @@ def shell_split(cmd):
         nonlocal words, redirs, here
         flush()
         if words or redirs:
-            stmts.append({"words": words, "redirs": redirs, "heredoc": here})
+            stmts.append({"words": words, "redirs": redirs, "heredoc": here, "chain": chain})
         words, redirs, here = [], [], None
 
     def add(t, mode):
@@ -259,12 +260,14 @@ def shell_split(cmd):
                 end(); i = k
             else:
                 end(); i += 1
+            chain += 1
         elif c in " \t":
             flush(); i += 1
         elif c == "#" and cur is None:
             j = cmd.find("\n", i); i = n if j < 0 else j
         elif c in ";|" or (c == "&" and not cmd.startswith("&>", i)):
-            end(); i += 2 if cmd[i:i + 2] in ("&&", "||", ";;", "|&") else 1
+            two = cmd[i:i + 2] in ("&&", "||", ";;", "|&")
+            end(); chain += c == ";" or (c == "&" and not two); i += 2 if two else 1
         elif c in "<>" or cmd.startswith("&>", i):
             if cur is not None and all(m == "raw" and t.isdigit() for t, m in cur):
                 cur = None
@@ -371,7 +374,13 @@ def parse_command(cmd, state, depth=0):
     ops = []
     if depth > 4 or not cmd:
         return ops
-    for st in shell_split(cmd):
+    tagged, chain = 0, None
+    for st in shell_split(cmd) + [None]:
+        for o in ops[tagged:]:
+            o["chain"] = chain                  # statements joined by && || | share one number
+        if st is None:
+            break
+        tagged, chain = len(ops), st["chain"]
         words = [_merge_raw(w) for w in st["words"]]
         argv, bad = [], []
         i = 0
@@ -494,6 +503,53 @@ def _dest_pairs(srcs, dst, raw_dst, P, state):
     return [(P(s), d + "/" + s.rstrip("/").rsplit("/", 1)[-1] if is_dir else d) for s in srcs]
 
 
+def _find_ops(args, bad, P):
+    """`find` with -delete or -exec rm. Conditions other than name, type f/d and depth are not evaluated:
+    such a command names a pattern, and its matches are not claimed file by file."""
+    k = 0
+    while k < len(args) and args[k] in ("-L", "-H", "-P", "-E", "-X", "-s", "-x", "-d"):
+        k += 1
+    bases = []
+    while k < len(args) and not args[k].startswith("-") and args[k] not in ("(", ")", "!"):
+        bases.append(args[k]); k += 1
+    names, ftype, rest, removes = [], None, [], False
+    while k < len(args):
+        a, v = args[k], args[k + 1] if k + 1 < len(args) else ""
+        if a in ("-name", "-iname"):
+            names.append(v); k += 2
+        elif a == "-type":
+            ftype = v
+            if v not in ("f", "d"):
+                rest.append("-type " + v)
+            k += 2
+        elif a in ("-exec", "-execdir", "-ok"):
+            e = next((j for j in range(k + 1, len(args)) if args[j] in (";", "+")), len(args))
+            removes = removes or args[k + 1].rsplit("/", 1)[-1] in ("rm", "srm") if k + 1 < len(args) else removes
+            k = e + 1
+        elif a == "-delete":
+            removes = True; k += 1
+        elif a in ("-print", "-print0", "-depth", "-xdev", "-a", "-and", ""):
+            k += 1
+        elif v and not v.startswith("-") and a.startswith("-") and a != "-not":
+            rest.append(a + " " + v); k += 2
+        else:
+            rest.append(a); k += 1
+    if not removes:
+        return []
+    if len(names) > 1:
+        rest.append("several -name patterns")
+    if any(x in ("!", "-not", "-o", "-or", "(") for x in rest):
+        names = []                              # the name test may be negated or optional
+    ops = []
+    for base in bases or ["."]:
+        b = P(base)
+        op = _op("file_delete", [b + "/" + (names[0] if len(names) == 1 else "*") if b else None],
+                 unresolved=[] if b else [base], note="find" + (" (not evaluated: %s)" % ", ".join(rest) if rest else ""))
+        op["only_if"], op["file_type"] = ", ".join(rest) or None, ftype if ftype in ("f", "d") else None
+        ops.append(op)
+    return ops
+
+
 def _verb_ops(verb, args, bad, P, state):
     unres = lambda xs: [a for a in xs if P(a) is None]
     if verb in ("rm", "unlink", "srm", "shred"):
@@ -598,12 +654,7 @@ def _verb_ops(verb, args, bad, P, state):
         _, rest = _opts_and_args(args)
         return [_op("content_modify", [P(rest[0])], note="sqlite3 write")] if rest else []
     if verb == "find":
-        base = next((a for a in args if not a.startswith("-")), ".")
-        name = next((args[k + 1] for k, a in enumerate(args[:-1]) if a in ("-name", "-iname")), "*")
-        if "-delete" in args or ("-exec" in args and "rm" in args):
-            b = P(base)
-            return [_op("file_delete", [b + "/" + name if b else None], unresolved=[] if b else [base], note="find")]
-        return []
+        return _find_ops(args, bad, P)
     if verb == "xargs" and any(a in ("rm", "mv", "srm") for a in args):
         return [_op("file_delete" if "mv" not in args else "file_move", unresolved=["<xargs input>"], note="xargs")]
     if verb == "defaults" and len(args) > 2 and args[0] in ("delete", "write") and any("Recent" in a for a in args[2:]):
@@ -792,10 +843,23 @@ def code_ops(code, state, argv):
     return ops
 
 
-def command_events(ts, source, cmd, state, family=None, layer="agent", **kw):
-    """Parse a command and return one Event per file operation, or one shell_cmd Event."""
+_ERREXIT = re.compile(r"(?:^|[;&\n])\s*set\s+(?:-\w*e\w*\b|-\w*o\s+errexit)")
+_ERR_LINE = re.compile(r"(?i)no such file|not permitted|denied|cannot|can't|fail|error|not found|no matches|read-only|exists|directory|unable|invalid")
+
+
+def _own_error(op, out):
+    """Does an error line in the recorded output name a file of this operation?"""
+    names = {p.rsplit("/", 1)[-1] for p in op["paths"] + op["inputs"]}
+    return any(_ERR_LINE.search(ln) and any(n and n in ln for n in names) for ln in out.split("\n"))
+
+
+def command_events(ts, source, cmd, state, family=None, layer="agent", exit_of_last=None, **kw):
+    """Parse a command and return one Event per file operation, or one shell_cmd Event.
+    exit_of_last: output of a call that ended with an error code. A shell script returns the code of its last
+    statement, so the result of the earlier statements is not recorded unless an error line names their files."""
     show = re.sub(r"\s*\n\s*", " ⏎ ", (cmd or "").strip())[:400]
     out = []
+    last = max((s["chain"] for s in shell_split(cmd or "")), default=None) if exit_of_last is not None and not _ERREXIT.search(cmd or "") else None
     bare = ShellState(None, state.home, state.known)
     bare.env = dict(state.env)
     fixed = {p for o in parse_command(cmd, bare) for p in o["paths"]}      # paths that do not depend on the cwd
@@ -806,6 +870,9 @@ def command_events(ts, source, cmd, state, family=None, layer="agent", **kw):
             e = Event(ts, layer, source, o["action"], show, o["note"], family, command=cmd, **kw)
             e.paths = [p] if p else []
             e.inputs, e.unresolved = o["inputs"], o["unresolved"]
+            e.only_if, e.file_type = o.get("only_if"), o.get("file_type")
+            if last is not None and o["chain"] < last and not _own_error(o, exit_of_last):
+                e.status, e.reason = "unknown", "the exit code belongs to a later statement of the same call"
             e.links = [l for l in o["links"] if l[0] == p]
             e.path_basis = "explicit" if layer == "agent" or p in fixed else state.basis
             out.append(e)
@@ -1693,6 +1760,22 @@ def fallback_signal(msg):
     return None
 
 
+def refusal_signal(msg):
+    """Description of a refused response, only when stop_reason records it."""
+    if not isinstance(msg, dict) or msg.get("stop_reason") != "refusal":
+        return None
+    d = msg.get("stop_details") if isinstance(msg.get("stop_details"), dict) else {}
+    return "stop_reason refusal (model %s, category %s)" % (msg.get("model") or "not recorded", d.get("category") or "not recorded")
+
+
+def fallback_record(d):
+    """Description of Claude Code's own record of a switch to another model after a refusal."""
+    if d.get("type") != "system" or d.get("subtype") != "model_refusal_fallback":
+        return None
+    return "model_refusal_fallback: %s -> %s (category %s)" % (
+        d.get("originalModel") or "not recorded", d.get("fallbackModel") or "not recorded", d.get("apiRefusalCategory") or "not recorded")
+
+
 def _session(ctx, agent, sid, fmt, env, cwd, aux=()):
     foreign = ctx.is_foreign(cwd)
     s = {"agent": agent, "session": sid, "identified_by": {"storage_format": fmt, "runtime": env},
@@ -1742,8 +1825,11 @@ def _tool_shell(ts, source, cmd, state, fam, out="", **kw):
         kw.update(status="unknown", reason="exit code hidden by '|| true'")
     done, rest = _proven_prefix(cmd, out) if kw.get("status") == "attempt" else (None, cmd)
     ev = []
+    m = re.match(r"failed: .*?exit code (\d+)", kw.get("reason") or "", re.I | re.S) if kw.get("status") == "attempt" else None
+    if m:
+        kw["exit_of_last"] = out or ""
     if done:
-        ev = command_events(ts, source, done, state, fam, **dict(kw, status="executed", reason="a later step of the same && chain ran; "
+        ev = command_events(ts, source, done, state, fam, **dict(kw, exit_of_last=None, status="executed", reason="a later step of the same && chain ran; "
                                                                 "the chain then ended with " + (kw.get("reason") or "an error")))
     return ev + command_events(ts, source, rest, state, fam, **kw)
 
@@ -1756,13 +1842,16 @@ def _claude_like(records, source, fam, ctx, sid, fmt, env, aux, vm=None):
             if isinstance(p, dict) and p.get("type") == "tool_result":
                 results[p.get("tool_use_id")] = (p, r)
     s = _session(ctx, fam, sid, fmt, env, foreign_cwd, aux)
-    fgn, ev = s["foreign_host"], []
+    fgn, ev, told = s["foreign_host"], [], set()
     for r in records:
         ts, content = r["ts"], r["content"]
         kw = dict(session=sid, foreign=fgn)
-        fb = fallback_signal(r.get("msg"))
-        if fb:
-            ev.append(Event(ts, "agent", source, "safeguard_fallback", fb, "response field", fam, **kw))
+        mid = (r.get("msg") or {}).get("id") if isinstance(r.get("msg"), dict) else None
+        for act, txt in (("refusal", refusal_signal(r.get("msg"))), ("safeguard_fallback", fallback_signal(r.get("msg"))),
+                         ("safeguard_fallback", r.get("switch"))):
+            if txt and (mid is None or (mid, act) not in told):     # one response is stored as several lines
+                told.add((mid, act))
+                ev.append(Event(ts, "agent", source, act, txt, "response field", fam, **kw))
         parts = content if isinstance(content, list) else [{"type": "text", "text": content or ""}]
         for p in parts:
             if not isinstance(p, dict):
@@ -1830,6 +1919,11 @@ def c_claude_code(files, rep, ctx):
                     env[k] = d[k]
             if d.get("permissionMode"):
                 aux.append("permissionMode=%s" % d["permissionMode"])
+            if fallback_record(d) and d.get("uuid") not in seen:
+                seen.add(d.get("uuid") or object())
+                recs.append({"ts": to_utc(d.get("timestamp")), "role": "system", "content": [], "cwd": d.get("cwd"), "msg": None,
+                             "raw": d, "origin": None, "switch": fallback_record(d)})
+                continue
             if d.get("type") not in ("user", "assistant") or not isinstance(d.get("message"), dict):
                 continue
             if d.get("uuid") in seen:
@@ -2303,6 +2397,11 @@ def discover_evidence(dirs, s=None):
     for top in dirs:
         if os.path.isfile(top):
             _classify(top, s); continue
+        name = os.path.basename(os.path.abspath(top))
+        if name.endswith("fseventsd"):          # the log folder itself was given
+            s.fsevents.append((top, _mount_of(name))); continue
+        if name == "IndexedDB":
+            s.claude_chat.append(os.path.dirname(os.path.abspath(top))); continue
         for r, ds, fs in os.walk(top):
             for d in list(ds):
                 if d.endswith("fseventsd"):
@@ -2790,12 +2889,19 @@ def attribute(events, ctx):
         if e.layer == "agent" and e.origin == "agent":
             for p in e.paths + [x for l in e.links for x in l]:
                 agent_paths.setdefault(p, []).append(e)
+            if e.only_if and e.only_if != "-type l":    # may have removed any match: an agent record for each of them
+                for p in e.paths:
+                    for q in ctx.fse:
+                        if q != p and fnmatch.fnmatchcase(q, p):
+                            agent_paths.setdefault(q, []).append(e)
             if e.unresolved:
                 unresolved_agent.append(e)
         for p in e.paths:
             hits = [p]
-            if is_glob(p):
-                hits = [q for q in ctx.fse if fnmatch.fnmatchcase(q, p) and not _TEMPISH.search(q)] or [p]
+            if is_glob(p) and not e.only_if:
+                need = {"f": "is_file", "d": "is_dir"}.get(e.file_type)
+                hits = [q for q, es in ctx.fse.items() if fnmatch.fnmatchcase(q, p) and not _TEMPISH.search(q)
+                        and (need is None or any(need in x.flags for x in es))] or [p]
             for q in hits:
                 claims.setdefault((q, e.action), []).append(e)
 
@@ -2880,11 +2986,50 @@ def attribute(events, ctx):
     una = {"fsevents", "shell_history", "office_bookmark", "knowledgeC", "trash_origin", "tcc"} - ctx.available
     missing_stores = ["%s was used on this host (%s) but its session store was not collected" % (ACTOR_LABEL[a], why)
                       for a, why in sorted(ctx.presence.items()) if a not in ctx.collected]
-    findings = []
+    findings, shared = [], {}
     for u in units:
+        if u["g"]:
+            for c in u["claims"]:
+                shared.setdefault((u["path"], _win_key(u["g"])), set()).add((
+                    ACTOR_LABEL.get(c.actor_family, "User (shell)") if c.origin != "human" else "User", ACTION_LABEL[u["action"]], c.status))
+    ctx.idle_sessions = uncollected_session_activity(ctx)
+    for u in units:
+        u["shared"] = shared.get((u["path"], _win_key(u["g"])), set()) if u["g"] else set()
         findings.append(_judge_unit(u, ctx, office, sfl, proposals, unresolved_agent, agent_paths, una, missing_stores))
     findings.sort(key=lambda r: (r["path"], r["window"][1] or r["time"] or "", r["action"]))
     return findings
+
+
+def uncollected_session_activity(ctx):
+    """{FSEvents window: agents} for session files that changed but are not part of the collection."""
+    have, out = [s["session"] for s in ctx.sessions if s["session"]], {}
+    for path, es in ctx.fse.items():
+        fam = next((f for f, rx in SESSION_FILE if rx.search(path)), None)
+        if fam and not ctx.is_foreign(path) and not any(h in path for h in have):
+            for e in es:
+                if set(e.flags) & {"created", "modified"}:
+                    out.setdefault((e.t0, e.t1), set()).add(ACTOR_LABEL[fam])
+    return out
+
+
+def window_company(u, ctx):
+    """What else happened to the same path, or could have, inside the FSEvents window of a claimed action."""
+    g, out = u["g"], []
+    if not g or not u["claims"] or not g["t1"]:
+        return out
+    trash = [m for m in g["moves"] if in_trash(m)]
+    if trash and u["action"] != "trash":
+        out.append("the path was moved to the Trash (%s)" % ", ".join(m.rsplit("/", 1)[-1] for m in dict.fromkeys(trash)))
+    if any(_DOWNLOAD.search(rename_peers(ctx, e)[0] or "") for e in g["events"]):
+        out.append("a browser download was saved to the path")
+    mine = {ACTOR_LABEL.get(c.actor_family, "User (shell)") if c.origin != "human" else "User" for c in u["claims"]}
+    for who, act, st in sorted(u.get("shared", ())):
+        if who not in mine:
+            out.append("%s also recorded: %s (%s)" % (who, act, st))
+    idle = sorted(ctx.idle_sessions.get((g["t0"], g["t1"]), set()))
+    if idle:
+        out.append("session files not in the collection were written: " + ", ".join(idle))
+    return out
 
 
 def _win_key(g):
@@ -2991,6 +3136,12 @@ def _judge_unit(u, ctx, office, sfl, proposals, unresolved_agent, agent_paths, u
         notes.append("the volume disappeared; ejecting, unplugging and shutdown leave the same record")
     if not cs and action == "archive":
         notes.append("an archive file was created; the tool and its contents are not recorded")
+    mixed = window_company(u, ctx)
+    if mixed:
+        notes.append("WARNING mixed window: %s. FSEvents give no separate times, so they do not show which actor made this change" % "; ".join(mixed))
+    cond = next((c.only_if for c in cs if c.only_if), None)
+    if cond:
+        notes.append("`find` removes only files that meet its conditions (%s); the matching files are not recorded" % cond)
     if at:
         notes.append("recorded result: " + at[0].reason)
         notes.append("FSEvents show a matching change in the same window despite the failure; its executor is not established" if g
@@ -3010,7 +3161,7 @@ def _judge_unit(u, ctx, office, sfl, proposals, unresolved_agent, agent_paths, u
               "action_label": ACTION_LABEL[action], "time": iso(ts), "time_kst": kst_str(ts),
               "window": [iso(g["t0"]), iso(g["t1"])] if g else [None, None], "window_kst": window if g else "",
               "inputs": sorted({i for c in cs for i in c.inputs}), "commands": list(dict.fromkeys(c.target for c in cs)),
-              "final_state": state, "auxiliary": aux, "notes": notes, "ruleset": RULESET,
+              "final_state": state, "auxiliary": aux, "notes": notes, "mixed_window": mixed, "ruleset": RULESET,
               "refusal_present": any(c.reason and c.reason.startswith("blocked") for c in at)})
     return r
 
@@ -3944,6 +4095,8 @@ def _run(a):
         if r["verdict"] != "HOLD":
             print("   %-32s %-10s %-16s %s" % (r["label"], ",".join(r["rules"]), r["action_label"], r["path"]))
             print("      written by: %s · executed by: %s · final state: %s" % (r["author"], r["executor"], r["final_state"]))
+            if r["mixed_window"]:
+                print("      WARNING mixed window: %s" % "; ".join(r["mixed_window"]))
     n = {}
     for r in findings:
         n[r["label"]] = n.get(r["label"], 0) + 1

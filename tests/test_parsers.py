@@ -95,6 +95,23 @@ class Formats(unittest.TestCase):
         self.assertTrue(afa.fallback_signal({"usage": {"iterations": [{"type": "message"}, {"type": "fallback_message", "model": "m"}]}}))
 
 
+    def test_refusal_and_model_switch_fields(self):
+        self.assertIsNone(afa.refusal_signal({"stop_reason": "end_turn", "content": [{"type": "text", "text": "I can't do that"}]}))
+        self.assertIn("category cyber", afa.refusal_signal({"model": "m1", "stop_reason": "refusal", "stop_details": {"category": "cyber"}}))
+        self.assertIsNone(afa.fallback_record({"type": "system", "subtype": "informational", "content": "safeguards stopped the response"}))
+        self.assertIn("m1 -> m2", afa.fallback_record({"type": "system", "subtype": "model_refusal_fallback", "originalModel": "m1", "fallbackModel": "m2"}))
+
+    def test_find_conditions(self):
+        def one(cmd):
+            return [(o["paths"], o["only_if"], o["file_type"]) for o in afa.parse_command(cmd, afa.ShellState(D.rstrip("/"), HOME))]
+        self.assertEqual(one("find x -type l -delete"), [([D + "x/*"], "-type l", None)])
+        self.assertEqual(one("find x -type l -print"), [])
+        self.assertEqual(one("find x -type f -name '*.png' -delete"), [([D + "x/*.png"], None, "f")])
+        self.assertEqual(one("find x y -name a.png -exec rm -f {} \\;"), [([D + "x/a.png"], None, None), ([D + "y/a.png"], None, None)])
+        self.assertEqual(one("find . -mtime +7 ! -name '*.docx' -delete"), [([D + "*"], "-mtime +7, !", None)])
+        self.assertEqual(one("find x -name '*.png' -exec grep rm {} +"), [])
+
+
 class Collection(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix="afa_test_")
@@ -165,6 +182,33 @@ class Collection(unittest.TestCase):
         write_jsonl(self.c.path("brain", "s", "transcript_full.jsonl"), self._step(1, "rm %sa.docx 2>/dev/null || true" % D, 0))
         c = self.c.fse((at(5), [(D + "z.docx", flags("created"), 1)])).run()
         self.assertEqual({e.status for e in c.events if e.action == "file_delete"}, {"unknown"})
+
+    def _failed(self, cmd, out):
+        return {(e.action, e.paths[0].rsplit("/", 1)[-1]): e.status for e in afa.command_events(
+            at(1), "t", cmd, afa.ShellState(D.rstrip("/"), HOME), status="attempt", reason="failed: Exit code 1", exit_of_last=out) if e.paths}
+
+    def test_exit_code_belongs_to_the_last_statement(self):
+        self.assertEqual(self._failed("cp a.docx b.docx\npandoc b.docx", "Exit code 127\ncommand not found: pandoc"), {("file_copy", "b.docx"): "unknown"})
+        self.assertEqual(self._failed("rm a.docx; rm b.docx", "rm: b.docx: No such file or directory"),
+                         {("file_delete", "a.docx"): "unknown", ("file_delete", "b.docx"): "attempt"})
+        self.assertEqual(self._failed("rm a.docx; ls zz", "rm: a.docx: No such file or directory"), {("file_delete", "a.docx"): "attempt"})
+        self.assertEqual(self._failed("rm a.docx && ls zz", "ls: zz"), {("file_delete", "a.docx"): "attempt"})
+        self.assertEqual(self._failed("set -euo pipefail\nrm a.docx\nls zz", "ls: zz"), {("file_delete", "a.docx"): "attempt"})
+
+    def test_refusal_is_reported_once_per_response(self):
+        s = Claude()
+        for _ in range(2):
+            s.say(at(1), "", id="m1", model="A", stop_reason="refusal", stop_details={"category": "cyber"})
+        s.rows.append({"type": "system", "subtype": "model_refusal_fallback", "uuid": "sys1", "sessionId": s.sid, "timestamp": iso(at(2)),
+                       "originalModel": "A", "fallbackModel": "B", "apiRefusalCategory": "cyber"})
+        got = [(e.action, e.detail) for e in self.c.claude(s).run().events if e.action in ("refusal", "safeguard_fallback")]
+        self.assertEqual(got, [("refusal", "response field"), ("safeguard_fallback", "response field")])
+
+    def test_log_folder_given_directly(self):
+        self.c.fse((at(5), [(D + "z.docx", flags("created"), 1)]))
+        s = afa.discover_evidence([self.c.path("DATA_.fseventsd")])
+        self.assertEqual([(os.path.basename(p), m) for p, m in s.fsevents], [("DATA_.fseventsd", "/")])
+        self.assertEqual(len(afa.discover_evidence([self.c.path("DATA_.fseventsd") + "/"]).fsevents), 1)
 
     def test_failed_chain_keeps_the_proven_part(self):
         cmd = "cd x && rm a.docx && echo deleted && rm b.docx"
