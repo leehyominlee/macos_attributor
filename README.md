@@ -11,6 +11,26 @@ Every finding lists the evidence that was met, the evidence that is missing and 
 
 Evidence is only opened for reading.
 
+### Disk images (AFF4 or raw), also on Windows
+
+`afa_image.py` reads the image directly. No mounting or conversion is needed.
+
+    pip install libfsapfs-python
+    python afa_image.py image.aff4 --list
+    python afa_image.py image.aff4 --user NAME --out ./afa_out
+
+It copies the files that the rules use, with their original times, records the SHA-256 of each in
+`evidence_files.csv`, and runs the unchanged `afa_live_v3.py` on the copy. From the Trash only the names and
+`.DS_Store` are copied. `--verify` checks the image against its acquisition hashes.
+
+- Tested with two AFF4 images of an APFS container (Digital Collector 3.9, uncompressed) on Windows with Python 3.14.
+  Raw images, compressed AFF4 and disks with a partition table are covered by synthetic tests only.
+- Volumes that are still encrypted need `--unlock password` or `--unlock recovery`. This has not been tested on a real image.
+- Split images and logical AFF4 images are not supported.
+- Claude Cowork sessions also need `ccl_chromium_reader`.
+- On Windows turn on long paths (`LongPathsEnabled`) and use a short output path; a file whose path is too long is
+  reported as not complete. The output folder holds personal data of the examined user.
+
 ## Development
 
 `afa_live_v3.py` is generated. Edit the modules in `afa/`, then run:
