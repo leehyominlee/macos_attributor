@@ -7,7 +7,8 @@ from .config import ACTION_LABEL, ACTOR_LABEL, AF_ACTIONS, ALL_EXT, ARCHIVE_EXT,
 from .paths import in_trash, is_glob
 from .context import AI_APPS, GUI_APPS, SESSION_FILE, SESSION_STORE, TERMINAL_APPS
 from .collect_os import _NOISE
-from .rules import RULESET, judge
+from .commands import _PREFIX_CMDS, _VERBS
+from .rules import RULESET, gui_can, judge, program_path
 
 # ── file system episodes ──
 
@@ -406,6 +407,7 @@ def attribute(events, ctx):
                 k = (ACTOR_LABEL.get(c.actor_family, "User (shell)") if c.origin != "human" else "User", ACTION_LABEL[u["action"]], c.status)
                 shared.setdefault((u["path"], _win_key(u["g"])), {}).setdefault(k, set()).add(kst_str(c.ts))
     ctx.idle_sessions = uncollected_session_activity(ctx)
+    ctx.agent_runs = agent_runs(events, ctx)
     for u in units:
         u["shared"] = shared.get((u["path"], _win_key(u["g"])), {}) if u["g"] else {}
         findings.append(_judge_unit(u, ctx, office, sfl, proposals, unresolved_agent, agent_paths, una, missing_stores))
@@ -497,6 +499,37 @@ def _focus_summary(ctx, t0, t1):
     return tot, gui
 
 
+# Commands whose effect on files is fully given by their text. Anything else, such as a script, can leave by-products.
+_CLEAR_VERBS = _VERBS | {"find", "ls", "cat", "head", "tail", "wc", "stat", "file", "grep", "rg", "echo", "printf", "pwd", "which", "test", "[",
+                         "mdls", "mdfind", "shasum", "md5", "du", "df", "diff", "cmp", "sort", "uniq", "cut", "tr", "date", "true", "sleep",
+                         "mkdir", "rmdir", "chmod", "xattr", "diskutil", "ps", "id", "whoami", "export", "set", "fi", "done", "if", "for"}
+
+
+def leaves_by_products(command):
+    for part in re.split(r"&&|\|\||[;|\n]", command):
+        words = [w for w in part.split() if not re.match(r"^\w+=", w)]
+        while words and words[0] in _PREFIX_CMDS:
+            words = words[1:]
+        if words and words[0].rsplit("/", 1)[-1].strip("\"'()") not in _CLEAR_VERBS:
+            return True
+    return False
+
+
+def agent_runs(events, ctx):
+    """[(start, end, working folder, description)] of agent commands that can leave by-products. What a script changes is
+    often not in the record, so a change below the working folder in the same window can be its by-product. The home folder itself is too
+    wide to be used as a working folder."""
+    cwd = {(s["agent"], s["session"]): s["cwd"] for s in ctx.sessions if s["cwd"] and not s["foreign_host"]}
+    out = []
+    for e in events:
+        w = cwd.get((e.actor_family, e.session))
+        if w and ctx.home and w.startswith(ctx.home + "/") and e.layer == "agent" and e.origin == "agent" and e.command \
+                and e.status in ("executed", "unknown") and e.ts and not e.foreign and leaves_by_products(e.command):
+            out.append((e.t0 or e.ts, e.t1 or e.ts, w.rstrip("/") + "/",
+                        "%s %s `%s`" % (ACTOR_LABEL.get(e.actor_family, e.actor_family), kst_str(e.ts), e.command[:80])))
+    return out
+
+
 _TCC_FOLDER = {"Downloads": "kTCCServiceSystemPolicyDownloadsFolder", "Desktop": "kTCCServiceSystemPolicyDesktopFolder",
                "Documents": "kTCCServiceSystemPolicyDocumentsFolder"}
 
@@ -528,6 +561,10 @@ def _judge_unit(u, ctx, office, sfl, proposals, unresolved_agent, agent_paths, u
     related = [path] + [x for l in links for x in l if x != path]
     bm = [b for p in dict.fromkeys(related) for b in office.get(p, [])]
     tot, gui = _focus_summary(ctx, g["t0"], g["t1"]) if g else ({}, {})
+    can = {a: s for a, s in gui.items() if gui_can(a, action, ext_of(path))}
+    managed = program_path(path)
+    # The original location in the Trash is written by Finder, so a script in the folder does not explain it.
+    ran = [d for a, b, w, d in ctx.agent_runs if path.startswith(w) and _overlap(a, b, g["t0"], g["t1"])] if g and g["t1"] and not u["origin"] else []
     base = path.rsplit("/", 1)[-1]
     rec = [desc(c) for p in dict.fromkeys(related) for c in agent_paths.get(p, [])]
     rec += ["unresolved agent command mentions this name: `%s`" % e.target[:100] for e in unresolved_agent if base in (e.command or "")]
@@ -535,15 +572,19 @@ def _judge_unit(u, ctx, office, sfl, proposals, unresolved_agent, agent_paths, u
         "agent_exec": [desc(c) for c in ex], "agent_unknown": [desc(c) for c in un], "agent_attempt": [desc(c) for c in at],
         "agent_fse": fse_d if ex and g and g["t1"] else [], "shell_fse": fse_d if shell and g and g["t1"] else [], "fse": fse_d, "shell_cmd": [desc(c) for c in shell],
         "office": ["%s, last used %s KST" % (b.detail, kst_str(b.ts) or "unknown") for b in bm],
-        "gui_focus": ["%s %ds within %s" % (a, s, window) for a, s in sorted(gui.items(), key=lambda x: -x[1])],
+        "gui_focus": ["%s %ds within %s" % (a, s, window) for a, s in sorted(can.items(), key=lambda x: -x[1])],
         "trash_origin": ["%s from %s" % (e.links[0][1], e.links[0][0]) for e in u["origin"]],
         "human_exec": [desc(c) for c in human], "human_fse": fse_d if human and g and g["t1"] else [], "proposal": [desc(p) for p in match[:3]],
         "agent_record": rec, "session_deleted": ctx.deleted, "sessions_uncollected": missing_stores,
+        "program_path": [managed] if managed else [], "agent_running": ran,
         "cli_ambiguous": [desc(c) for c in u["cli_ambiguous"]], "agents": [c.actor_family for c in ag],
         "proposer": match[0].actor_family if match else None, "unavailable": una,
     }
+    ev["why_missing"] = {}
+    if gui and not can:
+        ev["why_missing"]["gui_focus"] = "only apps that cannot perform this action were in focus: " + ", ".join(sorted(gui))
     if u["candidates"]:
-        ev["why_missing"] = {"shell_fse": "%d windows fit; the history has no time to choose one" % len(u["candidates"])}
+        ev["why_missing"]["shell_fse"] = "%d windows fit; the history has no time to choose one" % len(u["candidates"])
     r = judge(ev)
     aux, notes = [], []
     if tot:

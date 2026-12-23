@@ -86,7 +86,7 @@ class RuleEngine(unittest.TestCase):
     def test_gui_is_blocked(self):
         base = {"office": ["x"], "gui_focus": ["x"], "trash_origin": ["x"], "fse": ["x"]}
         self.assertEqual(afa.judge(base)["verdict"], "USER_GUI_CONFIRMED")
-        for k in ("agent_record", "session_deleted", "sessions_uncollected", "cli_ambiguous"):
+        for k in ("agent_record", "session_deleted", "sessions_uncollected", "cli_ambiguous", "program_path", "agent_running"):
             with self.subTest(block=k):
                 r = afa.judge(dict(base, **{k: ["reason"]}))
                 self.assertEqual(r["verdict"], "HOLD")
@@ -199,6 +199,63 @@ class EndToEnd(Base):
     def test_R4_blocked_by_agent_record(self):
         c = self.gui().claude(Claude().tool(at(300), command="mv a.docx ~/.Trash/")).run()
         self.assertNotIn("USER_GUI_CONFIRMED", [f["verdict"] for f in c.findings])
+
+    def one(self, path, action, app, *fl, extra=(), agent=None, trash=None):
+        c = self.case().knowledge((at(2), at(4), app)).fse((at(0), [("private/v", flags("modified"), 2)]), (at(5), [(path, flags(*fl), 5)] + list(extra)))
+        if agent:
+            c.claude(agent)
+        if trash:
+            c.trash(trash)
+        return c.run().find(path, action)
+
+    def test_R4_app_must_be_able_to_perform_the_action(self):
+        finder, word, preview = "com.apple.finder", "com.microsoft.Word", "com.apple.Preview"
+        for app, action, name, fl, ok in [
+                (finder, "content_modify", "a.docx", ["modified"], False), (word, "content_modify", "a.docx", ["modified"], True),
+                (word, "content_modify", "a.png", ["modified"], False), (preview, "content_modify", "a.png", ["modified"], True),
+                (finder, "file_delete", "a.docx", ["removed"], True), (word, "file_delete", "a.docx", ["removed"], False),
+                (finder, "file_copy", "a.docx", ["created", "cloned"], True), (finder, "archive", "a.zip", ["created"], True)]:
+            with self.subTest(app=app, action=action, name=name):
+                f = self.one(D + name, action, app, *fl)
+                self.assertEqual(f["verdict"], "USER_GUI_CONFIRMED" if ok else "HOLD", f)
+                if not ok:
+                    self.assertTrue(any("cannot perform this action" in m for m in f["missing"]), f["missing"])
+
+    def test_R4_not_for_files_that_programs_manage(self):
+        for p in (HOME + "/.config.json", HOME + "/.tool/a.json", HOME + "/Pictures/Photos Library.photoslibrary/database/a.db", HOME + "/Movies/X.fcpbundle/a.db"):
+            with self.subTest(p):
+                f = self.one(p, "file_delete", "com.apple.finder", "removed")
+                self.assertEqual(f["verdict"], "HOLD")
+                self.assertTrue(any("written by programs" in b for b in f["blocked"]), f["blocked"])
+        self.verdict(self.one(HOME + "/.Trash/a.docx", "trash_empty", "com.apple.finder", "removed"), "USER_GUI_CONFIRMED", "R4")
+
+    def test_R4_by_product_of_an_agent_script(self):
+        run = lambda t, cwd=D[:-1]: Claude(cwd=cwd).tool(at(t), command="python3 render.py")
+        go = lambda agent: self.one(D + "out/page.png", "file_delete", "com.apple.finder", "removed", agent=agent)
+        f = go(run(3))
+        self.assertEqual(f["verdict"], "HOLD")
+        self.assertTrue(any("agent script or program ran in this folder" in b for b in f["blocked"]))
+        self.verdict(go(run(60)), "USER_GUI_CONFIRMED", "R4")                      # another window
+        self.verdict(go(run(3, HOME + "/Other")), "USER_GUI_CONFIRMED", "R4")      # another folder
+        self.verdict(go(run(3, HOME)), "USER_GUI_CONFIRMED", "R4")                 # the home folder is too wide
+
+    def test_which_commands_leave_by_products(self):
+        for cmd, want in (("ls -la && find . -type l -delete", False), ("LANG=C sudo rm a.docx; cat b | wc -l", False), ("python3 x.py", True),
+                          ("ls; ./render.sh", True), ("/opt/bin/soffice --convert-to pdf a.docx", True), ("/bin/rm a.docx", False)):
+            self.assertEqual(afa.leaves_by_products(cmd), want, cmd)
+
+    def test_R4_put_back_record_outweighs_a_running_script(self):
+        f = self.one(D + "a.docx", "trash", "com.apple.finder", "renamed", extra=[(HOME + "/.Trash/a.docx", flags("renamed"), 5)],
+                     agent=Claude().tool(at(3), command="python3 render.py"), trash=("a.docx", "Users/tester/Downloads/", "a.docx"))
+        self.verdict(f, "USER_GUI_CONFIRMED", "R4")
+
+    def test_program_path(self):
+        for p, managed in ((D + "a.docx", False), (HOME + "/.Trash/a.docx", False), (HOME + "/.Trash/.env", True), ("/Volumes/U/.Trashes/501/a.pdf", False),
+                           (HOME + "/Library/x/a.db", True), (D + "deck.key", False), (D + "deck.key/Index.zip", True), ("/Volumes/USB", False)):
+            self.assertEqual(bool(afa.program_path(p)), managed, p)
+
+    def test_every_gui_app_has_a_capability(self):
+        self.assertEqual(set(afa.GUI_APP_CAN), afa.GUI_APPS)
 
     def test_R8_deleted_session(self):
         gone = (HOME + "/.claude/projects/p/old.jsonl", flags("removed"), 77)

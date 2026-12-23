@@ -1,20 +1,23 @@
 """Verdict rules R1-R9. Frozen by git tag; nothing else belongs in this file."""
 from __future__ import annotations
 
+import re
+
 from .config import ACTOR_LABEL
 
 # ═════════════════════════ ATTRIBUTION RULES ═════════════════════════
 # Everything the verdict depends on is in this section. Frozen by git tag before any comparison
 # with ground truth; bump RULESET when changing it.
 
-RULESET = "v4.2"
+RULESET = "v4.3"
 RULES = {
     "R1": "AI confirmed: agent execution record + FSEvents on the same path in the same time window",
     "R2": "Session record only: agent record without matching FSEvents; actor not confirmed",
     "R3a": "User (CLI) confirmed: original command in the interactive shell history + one FSEvents window on the same path that fits it",
     "R3b": "Shell record only: command in the shell history without a single matching FSEvents window; not confirmed",
-    "R4": "User (GUI) confirmed: (Office bookmark or GUI app focus) + (Trash original location or FSEvents), "
-          "only when no agent session record exists",
+    "R4": "User (GUI) confirmed: (Office bookmark or focus of a GUI app that can perform the action) + (Trash original location "
+          "or FSEvents), only when no agent session record exists, for a file the user handles in the GUI, and when no agent "
+          "script or program ran in the folder in the same window",
     "R5a": "Written by AI, executed by user: command proposed by the agent + execution record with origin:human "
            "+ FSEvents on the same path in the same time window",
     "R5b": "Session record only: proposal and origin:human record without matching FSEvents; not confirmed",
@@ -38,7 +41,7 @@ EVIDENCE = {
     "shell_cmd": "original command in the interactive shell history",
     "shell_fse": "single FSEvents window on the same path that fits the shell command",
     "office": "Office bookmark for this path",
-    "gui_focus": "GUI app focus (knowledgeC) in the event window",
+    "gui_focus": "focus of a GUI app that can perform this action (knowledgeC) in the event window",
     "trash_origin": "Trash original location (.DS_Store) for this path",
     "fse": "FSEvents consistent with this action",
     "proposal": "same command proposed earlier by the agent",
@@ -49,6 +52,54 @@ SOURCE_OF = {"agent_fse": "fsevents", "fse": "fsevents", "shell_cmd": "shell_his
              "shell_fse": "fsevents", "human_fse": "fsevents", "office": "office_bookmark",
              "gui_focus": "knowledgeC", "trash_origin": "trash_origin"}
 
+# R4: what a GUI app can do to a file. App focus counts only for an action the app itself can perform:
+# Finder moves, copies, compresses and deletes files but never changes their content; a document app saves its own formats.
+_FILE_OPS = {"trash", "trash_empty", "file_delete", "file_move", "file_copy", "create", "archive", "volume_op"}
+_SAVE_OPS = {"content_modify", "create", "file_copy", "file_move"}
+_IMAGES = {"png", "jpg", "jpeg", "gif", "heic", "heif", "tif", "tiff", "bmp", "webp", "psd"}
+_WORD = {"docx", "docm", "doc", "rtf", "txt", "pdf", "html", "xml"}
+_EXCEL = {"xlsx", "xlsm", "xls", "csv", "tsv", "txt", "pdf", "html", "xml"}
+_NUMBERS, _PAGES = {"numbers", "xlsx", "csv", "tsv", "pdf"}, {"pages", "docx", "rtf", "txt", "pdf"}
+_KEYNOTE = {"key", "pptx", "pdf"} | _IMAGES
+GUI_APP_CAN = {
+    "com.apple.finder": (_FILE_OPS, None),
+    "com.apple.archiveutility": ({"archive", "create"}, None),
+    "com.microsoft.word": (_SAVE_OPS, _WORD), "com.microsoft.excel": (_SAVE_OPS, _EXCEL),
+    "com.microsoft.powerpoint": (_SAVE_OPS, {"pptx", "pptm", "ppt", "pdf"} | _IMAGES),
+    "com.apple.preview": (_SAVE_OPS, {"pdf"} | _IMAGES),
+    "com.apple.textedit": (_SAVE_OPS, {"txt", "rtf", "docx", "doc", "html", "xml", "md", "csv", "tsv", "json", "log"}),
+    "com.apple.numbers": (_SAVE_OPS, _NUMBERS), "com.apple.iwork.numbers": (_SAVE_OPS, _NUMBERS),
+    "com.apple.pages": (_SAVE_OPS, _PAGES), "com.apple.iwork.pages": (_SAVE_OPS, _PAGES),
+    "com.apple.keynote": (_SAVE_OPS, _KEYNOTE), "com.apple.iwork.keynote": (_SAVE_OPS, _KEYNOTE),
+    "com.apple.notes": ({"create"}, {"pdf"}),
+}
+
+
+def gui_can(app, action, ext):
+    ops, exts = GUI_APP_CAN.get(app.lower(), ((), None))
+    return action in ops and (exts is None or ext in exts)
+
+
+# R4: hidden files, ~/Library and the inside of packages are written by programs, not handled by the user in the GUI.
+_PACKAGE = re.compile(r"(?i)\.(?:photoslibrary|photolibrary|musiclibrary|tvlibrary|aplibrary|imovielibrary|fcpbundle|app|framework|bundle|"
+                      r"plugin|kext|xcodeproj|xcworkspace|sparsebundle|backupbundle|rtfd|pages|numbers|key)$")
+
+
+def program_path(path):
+    """Why the path is one that programs manage, or None. An item in the Trash is judged by its own name."""
+    parts = [p for p in path.split("/") if p]
+    if ".Trash" in parts:
+        parts = parts[parts.index(".Trash") + 1:]
+    elif ".Trashes" in parts:
+        parts = parts[parts.index(".Trashes") + 2:]
+    hidden = next((p for p in parts if p.startswith(".")), None)
+    if hidden:
+        return "hidden file or folder %s" % hidden
+    if len(parts) > 3 and parts[0] == "Users" and parts[2] == "Library":
+        return "inside the Library folder"
+    package = next((p for p in parts[:-1] if _PACKAGE.search(p)), None)
+    return "inside the package %s" % package if package else None
+
 
 def judge(ev):
     """Pure rule engine.
@@ -57,6 +108,7 @@ def judge(ev):
       agent_unknown, agent_attempt  lists of agent records without a confirmed result / with a failure
       agent_record                  list of any agent records naming this path
       session_deleted, sessions_uncollected  lists of guard reasons (R8)
+      program_path, agent_running   lists of reasons why the GUI rule does not apply (R4)
       cli_ambiguous                 list: untimed shell commands that could also explain this event
       agents, proposer              agent names
       unavailable                   set of evidence sources that were not collected
@@ -78,6 +130,9 @@ def judge(ev):
         gui_block.append("R4: agent session record exists for this path")
     if has("cli_ambiguous"):
         gui_block.append("R4: a shell history command without a timestamp may explain this event")
+    gui_block += ["R4: written by programs, not handled in the GUI: " + x for x in ev.get("program_path") or []]
+    if has("agent_running"):
+        gui_block.append("R4: an agent script or program ran in this folder in the same window: " + ev["agent_running"][0])
     actor_side = has("office") or has("gui_focus")
     file_side = has("trash_origin") or has("fse")
     trace = {
