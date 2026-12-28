@@ -9,7 +9,7 @@ from .config import ACTOR_LABEL
 # Everything the verdict depends on is in this section. Frozen by git tag before any comparison
 # with ground truth; bump RULESET when changing it.
 
-RULESET = "v4.4"
+RULESET = "v4.5"
 RULES = {
     "R1": "AI confirmed: agent execution record + FSEvents on the same path in the same time window",
     "R2": "Session record only: agent record without matching FSEvents; actor not confirmed",
@@ -55,7 +55,9 @@ SOURCE_OF = {"agent_fse": "fsevents", "fse": "fsevents", "shell_cmd": "shell_his
 
 # R4: what a GUI app can do to a file. App focus counts only for an action the app itself can perform:
 # Finder moves, copies, compresses and deletes files but never changes their content; a document app saves its own formats.
-_FILE_OPS = {"trash", "trash_empty", "file_delete", "file_move", "file_copy", "create", "archive", "volume_op"}
+# No app is listed for volume_op: the system itself creates and removes mount points (plug-in, sleep, wake, eject by a command),
+# so such a record next to Finder focus does not show that the user ejected anything.
+_FILE_OPS = {"trash", "trash_empty", "file_delete", "file_move", "file_copy", "create", "archive"}
 _SAVE_OPS = {"content_modify", "create", "file_copy", "file_move"}
 _IMAGES = {"png", "jpg", "jpeg", "gif", "heic", "heif", "tif", "tiff", "bmp", "webp", "psd"}
 _WORD = {"docx", "docm", "doc", "rtf", "txt", "pdf", "html", "xml"}
@@ -76,7 +78,10 @@ GUI_APP_CAN = {
 }
 
 
-def gui_can(app, action, ext):
+def gui_can(app, action, ext, writer=None):
+    """writer: the sandboxed app whose container held the saved file, when FSEvents show it. Only its own focus counts then."""
+    if writer and app.lower() != writer.lower():
+        return False
     ops, exts = GUI_APP_CAN.get(app.lower(), ((), None))
     return action in ops and (exts is None or ext in exts)
 

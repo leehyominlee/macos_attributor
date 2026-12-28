@@ -72,6 +72,7 @@ class Context:
         self.dirs = set()
         self.fse = {}                          # path -> [fsevents Event]
         self.nodes = {}
+        self.saves = {}                        # (node, log) -> records in the temporary save folder of an app
         self.focus = []                        # (t0, t1, bundle id)
         self.tcc = []
         self.presence = {}                     # agent -> reason it was present on this host

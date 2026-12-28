@@ -17,7 +17,7 @@ from urllib.parse import unquote
 
 # ═════ afa/config.py ═════
 
-VERSION = "3.10"
+VERSION = "3.11"
 KST = 9 * 3600
 DISPLAY_TZ = timezone(timedelta(seconds=KST))
 
@@ -1444,6 +1444,7 @@ class Context:
         self.dirs = set()
         self.fse = {}                          # path -> [fsevents Event]
         self.nodes = {}
+        self.saves = {}                        # (node, log) -> records in the temporary save folder of an app
         self.focus = []                        # (t0, t1, bundle id)
         self.tcc = []
         self.presence = {}                     # agent -> reason it was present on this host
@@ -1590,6 +1591,10 @@ _NOISE = re.compile(r"/(?:Library/(?!Application Support/com\.apple\.sharedfilel
                     r"\.codex/|\.claude/|\.gemini/|\.antigravity|\.git/|\.vscode/|[^/]+\.app/|\.zsh_sessions/|\.Spotlight|\.fseventsd|DCCollection_)")
 
 
+# Where a sandboxed app writes a document before it exchanges it with the file being saved. Group 1: the app.
+SANDBOX_SAVE = re.compile(r"^/Users/[^/]+/Library/Containers/([^/]+)/Data/tmp/TemporaryItems/NSIRD_[^/]+/[^/]+$")
+
+
 def _read_file(p):
     with open(p, "rb") as f:
         return f.read()
@@ -1661,12 +1666,16 @@ def c_fsevents(sources, rep, ctx, want=None, exclude=None):
                 keep = session or (not noise and (full.startswith(("/Users/", "/Volumes/", "/private/tmp/"))))
                 if want is not None and not session:
                     keep = bool(keep and want.search(full))
-                if not keep:
+                save = not keep and fl & 0x8 and SANDBOX_SAVE.match(full)
+                if not keep and not save:
                     continue
                 e = Event(None, "os", "os.fsevents", "fs_event", full, "log " + name, paths=[full],
                           t0=prev if trusted else None, t1=mt if trusted else None,
                           flags=fse_flags(fl), node=node, eid=eid)
-                ev.append(e)
+                if save:                        # only links the names of one file; not a finding
+                    ctx.saves.setdefault((node, name), []).append(e)
+                else:
+                    ev.append(e)
             prev = mt
         got = True
         total += n
@@ -2661,7 +2670,7 @@ def logical_home(home, root):
 # Everything the verdict depends on is in this section. Frozen by git tag before any comparison
 # with ground truth; bump RULESET when changing it.
 
-RULESET = "v4.4"
+RULESET = "v4.5"
 RULES = {
     "R1": "AI confirmed: agent execution record + FSEvents on the same path in the same time window",
     "R2": "Session record only: agent record without matching FSEvents; actor not confirmed",
@@ -2707,7 +2716,9 @@ SOURCE_OF = {"agent_fse": "fsevents", "fse": "fsevents", "shell_cmd": "shell_his
 
 # R4: what a GUI app can do to a file. App focus counts only for an action the app itself can perform:
 # Finder moves, copies, compresses and deletes files but never changes their content; a document app saves its own formats.
-_FILE_OPS = {"trash", "trash_empty", "file_delete", "file_move", "file_copy", "create", "archive", "volume_op"}
+# No app is listed for volume_op: the system itself creates and removes mount points (plug-in, sleep, wake, eject by a command),
+# so such a record next to Finder focus does not show that the user ejected anything.
+_FILE_OPS = {"trash", "trash_empty", "file_delete", "file_move", "file_copy", "create", "archive"}
 _SAVE_OPS = {"content_modify", "create", "file_copy", "file_move"}
 _IMAGES = {"png", "jpg", "jpeg", "gif", "heic", "heif", "tif", "tiff", "bmp", "webp", "psd"}
 _WORD = {"docx", "docm", "doc", "rtf", "txt", "pdf", "html", "xml"}
@@ -2728,7 +2739,10 @@ GUI_APP_CAN = {
 }
 
 
-def gui_can(app, action, ext):
+def gui_can(app, action, ext, writer=None):
+    """writer: the sandboxed app whose container held the saved file, when FSEvents show it. Only its own focus counts then."""
+    if writer and app.lower() != writer.lower():
+        return False
     ops, exts = GUI_APP_CAN.get(app.lower(), ((), None))
     return action in ops and (exts is None or ext in exts)
 
@@ -2913,6 +2927,26 @@ def replaced_by_save(ctx, g):
     return None
 
 
+def _app_temp(ctx, e):
+    """Records of the same file in the temporary save folder of a sandboxed app, in the same log."""
+    return ctx.saves.get((e.node, e.detail[4:]), []) if e.node is not None and "renamed" in e.flags and not e.target.startswith("/Volumes/") else []
+
+
+def sandbox_save(ctx, g):
+    """A sandboxed app saved the document: (app, temporary path), or None. It writes the new content in its container and
+    exchanges the two files, so in one log a file created there takes over the path and the old file leaves it under a
+    temporary name. The temporary name and the order of the event IDs differ between apps and are not used. Without a
+    trace of the old file it may be a new document, not a content change."""
+    def left(e):
+        return _app_temp(ctx, e) or [o for o in ctx.nodes.get((e.node, False), []) if o.detail == e.detail
+                                     and _TEMPISH.search(o.target) and not _DOWNLOAD.search(o.target)]
+    for e in g["events"]:
+        new = next((o for o in _app_temp(ctx, e) if "created" in o.flags), None)
+        if new and any(x.node != e.node and "renamed" in x.flags and left(x) for x in g["events"]):
+            return SANDBOX_SAVE.match(new.target).group(1), new.target
+    return None
+
+
 def path_groups(ctx, path):
     """FSEvents of one path grouped per log window, in time order."""
     out = {}
@@ -2925,11 +2959,19 @@ def path_groups(ctx, path):
         if n:
             g["moves"].append(n)
         if "renamed" in e.flags and not n and not p:
-            g["open_rename"] = True             # renamed, other side unknown
+            if _app_temp(ctx, e):
+                g["by_app"] = True              # came from or went to the save folder of an app: not a move by itself
+            else:
+                g["open_rename"] = True         # renamed, other side unknown
         if p and _TEMPISH.search(p) and not _DOWNLOAD.search(p):
             g["swapped_in"] = p                 # written under a temporary name, then renamed to this path
     for g in out.values():
         g["saved_with"] = replaced_by_save(ctx, g)
+        g["app_save"] = sandbox_save(ctx, g)
+        if g["app_save"]:                       # the old file leaves under a temporary name; that is not a move of the document
+            g["swapped_in"] = g["app_save"][1]
+            g["moves"] = [m for m in g["moves"] if not _TEMPISH.search(m)]
+            g["to"] = g["moves"][-1] if g["moves"] else None
         trash = [m for m in g["moves"] if in_trash(m)]
         if trash and not in_trash(path):
             g["to"] = trash[-1]
@@ -2957,7 +2999,7 @@ def observed_actions(g):
         acts.append("archive")
     elif swapped or g.get("saved_with"):
         acts.append("content_modify")           # atomic save through a temporary file
-    elif "renamed" in f and not to and not fr:
+    elif "renamed" in f and not to and not fr and not g.get("by_app"):
         acts.append("content_modify" if len({e.node for e in g["events"]}) > 1 else "file_move")
     if "modified" in f and "created" not in f and not is_archive and "content_modify" not in acts:
         acts.append("content_modify")
@@ -3401,7 +3443,8 @@ def _judge_unit(u, ctx, office, sfl, proposals, unresolved_agent, agent_paths, u
     related = [path] + [x for l in links for x in l if x != path]
     bm = [b for p in dict.fromkeys(related) for b in office.get(p, [])]
     tot, gui = _focus_summary(ctx, g["t0"], g["t1"]) if g else ({}, {})
-    can = {a: s for a, s in gui.items() if gui_can(a, action, ext_of(path))}
+    writer = g["app_save"][0] if g and g["app_save"] and action == "content_modify" else None
+    can = {a: s for a, s in gui.items() if gui_can(a, action, ext_of(path), writer)}
     managed = program_path(path)
     # The original location in the Trash is written by Finder, so a script in the folder does not explain it.
     ran = [d for a, b, w, d in ctx.agent_runs if path.startswith(w) and _overlap(a, b, g["t0"], g["t1"])] if g and g["t1"] and not u["origin"] else []
@@ -3424,6 +3467,10 @@ def _judge_unit(u, ctx, office, sfl, proposals, unresolved_agent, agent_paths, u
     ev["why_missing"] = {}
     if gui and not can:
         ev["why_missing"]["gui_focus"] = "only apps that cannot perform this action were in focus: " + ", ".join(sorted(gui))
+    if writer and not can:
+        ev["why_missing"]["gui_focus"] = "the file was saved by %s, which was not in focus" % writer
+    if action == "volume_op":
+        ev["why_missing"]["gui_focus"] = "app focus does not count for a mount point; the system also creates and removes them"
     if u["candidates"]:
         ev["why_missing"]["shell_fse"] = "%d windows fit; the history has no time to choose one" % len(u["candidates"])
     r = judge(ev)
@@ -3458,8 +3505,10 @@ def _judge_unit(u, ctx, office, sfl, proposals, unresolved_agent, agent_paths, u
     state = final_state(ctx, path)
     if g and g.get("saved_with") and action == "content_modify":
         notes.append("Office owner file in the same window: %s; the saved value is not recorded" % g["saved_with"])
+    if writer:
+        notes.append("saved by the sandboxed app %s, which exchanged the file with %s; the saved value is not recorded" % g["app_save"])
     if not cs and action == "volume_op":
-        notes.append("the volume disappeared; ejecting, unplugging and shutdown leave the same record")
+        notes.append("the volume disappeared; ejecting, unplugging, sleep and shutdown leave the same record")
     if not cs and action == "archive":
         notes.append("an archive file was created; the tool and its contents are not recorded")
     mixed = window_company(u, ctx)

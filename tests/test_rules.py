@@ -705,5 +705,87 @@ class V31(Base):
         self.assertIsNone(self.volume("mount", cmd="diskutil eject /Volumes/USB").find("/Volumes/USB")["window"][1])
 
 
+class V45(Base):
+    """Records seen in the pilot of the validation experiment (macOS 26.6): a sandboxed document app saves by exchanging
+    the file with one written in its container, and mount points come and go without the user."""
+    F, SB = D + "a.docx", D + "a.docx.sb-396e8e7b-O3621d"
+    TMP = HOME + "/Library/Containers/com.apple.TextEdit/Data/tmp/TemporaryItems/NSIRD_TextEdit_OcgtfI/a.docx"
+    RECORDS = {
+        "old leaves": (F, flags("renamed", "xattr_mod"), 5),
+        "temp written": (TMP, flags("created", "inode_meta_mod", "renamed", "modified", "permission_change", "xattr_mod"), 9),
+        "temp old": (TMP, flags("renamed", "xattr_mod"), 5),
+        "sb": (SB, flags("removed", "renamed", "xattr_removed", "cloned"), 5),
+        "new arrives": (F, flags("inode_meta_mod", "renamed", "xattr_mod", "xattr_removed", "cloned"), 9),
+    }
+
+    def save(self, *without, app="com.apple.TextEdit", extra=(), c=None):
+        logs = [r for k, r in self.RECORDS.items() if k not in without] + list(extra)
+        c = (c or self.case()).knowledge((at(6), at(8), app))
+        return c.fse((at(5), [(self.F, flags("created", "modified"), 5)]), (at(10), logs)).run()
+
+    def acts(self, c):
+        return [(f["action"], f["verdict"]) for f in c.findings if f["window"][1] == at(10).isoformat()]
+
+    def test_sandboxed_save_is_one_content_change(self):
+        c = self.save()
+        self.assertEqual(self.acts(c), [("content_modify", "USER_GUI_CONFIRMED")])
+        f = c.find(self.F, "content_modify")
+        self.assertEqual((f["rules"], f["linked_paths"], f["renames"]), (["R4"], [], []))
+        self.assertTrue(any("com.apple.TextEdit" in n for n in f["notes"]))
+        self.assertTrue(f["final_state"].startswith("present"), f["final_state"])
+
+    def test_other_temporary_name_and_event_order(self):
+        """Excel: another name in the container, no .sb- file, and event IDs in the opposite order."""
+        x, t = D + "b.xlsx", HOME + "/Library/Containers/com.microsoft.Excel/Data/tmp/TemporaryItems/NSIRD_Excel_E9lkMg/77156A10.MACTF"
+        for app, verdict in (("com.microsoft.Excel", "USER_GUI_CONFIRMED"), ("com.apple.TextEdit", "HOLD")):
+            c = self.case().knowledge((at(6), at(8), app)).fse((at(5), [(x, flags("created"), 5)]), (at(10), [
+                (x, flags("renamed", "xattr_mod"), 9), (x, flags("renamed", "xattr_mod"), 5),
+                (t, flags("created", "inode_meta_mod", "renamed", "modified"), 9), (t, flags("removed", "renamed"), 5)])).run()
+            self.assertEqual(self.acts(c), [("content_modify", verdict)])
+
+    def test_new_document_is_neither_a_move_nor_a_change(self):
+        c = self.save("old leaves", "temp old", "sb")
+        self.assertEqual(self.acts(c), [])
+
+    def test_each_part_of_the_exchange_is_needed(self):
+        for gone in (["temp written"], ["new arrives"], ["old leaves"], ["sb", "temp old"]):
+            with self.subTest(without=gone):
+                self.assertNotIn("content_modify", [a for a, _ in self.acts(self.save(*gone))])
+
+    def test_one_trace_of_the_old_file_is_enough(self):
+        for gone in ("sb", "temp old"):
+            with self.subTest(without=gone):
+                self.assertEqual(self.acts(self.save(gone)), [("content_modify", "USER_GUI_CONFIRMED")])
+
+    def test_focus_must_be_the_app_that_wrote_the_file(self):
+        for app in ("com.microsoft.Word", "com.apple.finder"):
+            f = self.save(app=app).find(self.F, "content_modify")
+            self.verdict(f, "HOLD", "R7a")
+            self.assertTrue(any("com.apple.TextEdit" in m for m in f["missing"]), f["missing"])
+
+    def test_agent_record_still_blocks_the_save(self):
+        c = self.case().claude(Claude().tool(at(7), command="sed -i '' s/1/2/ a.docx"))
+        self.verdict(self.save(c=c).find(self.F, "content_modify"), "AI_CONFIRMED", "R1")
+
+    def test_new_document_after_a_trash_is_not_a_content_change(self):
+        c = self.save("temp old", "sb", extra=[(HOME + "/.Trash/a.docx", flags("renamed"), 5)])
+        self.assertEqual([a for a, _ in self.acts(c)], ["trash"])
+
+    def test_a_save_does_not_fit_a_move_command(self):
+        c = self.save(c=self.case().shell("cd ~/Downloads", "mv a.docx b.docx"))
+        self.verdict(c.find(self.F, "file_move"), "SHELL_RECORD_ONLY", "R3b")
+
+    def test_mount_point_records_never_confirm_a_user(self):
+        for fl in (("removed",), ("folder_created", "removed")):
+            c = self.case().knowledge((at(1), at(4), "com.apple.finder"))
+            f = c.fse((at(5), [("/Volumes/USB 1", flags("is_dir", *fl), 5)])).run().find("/Volumes/USB 1", "volume_op")
+            self.verdict(f, "HOLD", "R7a")
+            self.assertTrue(any("mount point" in m for m in f["missing"]), f["missing"])
+
+    def test_eject_command_still_counts(self):
+        c = self.case().shell("diskutil eject /Volumes/USB").fse((at(5), [("/Volumes/USB", flags("is_dir", "removed"), 5)])).run()
+        self.verdict(c.find("/Volumes/USB"), "USER_CLI_CONFIRMED", "R3a")
+
+
 if __name__ == "__main__":
     unittest.main()

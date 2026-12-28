@@ -6,7 +6,7 @@ from datetime import timedelta
 from .config import ACTION_LABEL, ACTOR_LABEL, AF_ACTIONS, ALL_EXT, ARCHIVE_EXT, OFFICE_EXT, ext_of, kst_str
 from .paths import in_trash, is_glob
 from .context import AI_APPS, GUI_APPS, SESSION_FILE, SESSION_STORE, TERMINAL_APPS
-from .collect_os import _NOISE
+from .collect_os import SANDBOX_SAVE, _NOISE
 from .commands import _PREFIX_CMDS, _VERBS
 from .rules import RULESET, deletion_counts, gui_can, judge, program_path
 
@@ -76,6 +76,26 @@ def replaced_by_save(ctx, g):
     return None
 
 
+def _app_temp(ctx, e):
+    """Records of the same file in the temporary save folder of a sandboxed app, in the same log."""
+    return ctx.saves.get((e.node, e.detail[4:]), []) if e.node is not None and "renamed" in e.flags and not e.target.startswith("/Volumes/") else []
+
+
+def sandbox_save(ctx, g):
+    """A sandboxed app saved the document: (app, temporary path), or None. It writes the new content in its container and
+    exchanges the two files, so in one log a file created there takes over the path and the old file leaves it under a
+    temporary name. The temporary name and the order of the event IDs differ between apps and are not used. Without a
+    trace of the old file it may be a new document, not a content change."""
+    def left(e):
+        return _app_temp(ctx, e) or [o for o in ctx.nodes.get((e.node, False), []) if o.detail == e.detail
+                                     and _TEMPISH.search(o.target) and not _DOWNLOAD.search(o.target)]
+    for e in g["events"]:
+        new = next((o for o in _app_temp(ctx, e) if "created" in o.flags), None)
+        if new and any(x.node != e.node and "renamed" in x.flags and left(x) for x in g["events"]):
+            return SANDBOX_SAVE.match(new.target).group(1), new.target
+    return None
+
+
 def path_groups(ctx, path):
     """FSEvents of one path grouped per log window, in time order."""
     out = {}
@@ -88,11 +108,19 @@ def path_groups(ctx, path):
         if n:
             g["moves"].append(n)
         if "renamed" in e.flags and not n and not p:
-            g["open_rename"] = True             # renamed, other side unknown
+            if _app_temp(ctx, e):
+                g["by_app"] = True              # came from or went to the save folder of an app: not a move by itself
+            else:
+                g["open_rename"] = True         # renamed, other side unknown
         if p and _TEMPISH.search(p) and not _DOWNLOAD.search(p):
             g["swapped_in"] = p                 # written under a temporary name, then renamed to this path
     for g in out.values():
         g["saved_with"] = replaced_by_save(ctx, g)
+        g["app_save"] = sandbox_save(ctx, g)
+        if g["app_save"]:                       # the old file leaves under a temporary name; that is not a move of the document
+            g["swapped_in"] = g["app_save"][1]
+            g["moves"] = [m for m in g["moves"] if not _TEMPISH.search(m)]
+            g["to"] = g["moves"][-1] if g["moves"] else None
         trash = [m for m in g["moves"] if in_trash(m)]
         if trash and not in_trash(path):
             g["to"] = trash[-1]
@@ -120,7 +148,7 @@ def observed_actions(g):
         acts.append("archive")
     elif swapped or g.get("saved_with"):
         acts.append("content_modify")           # atomic save through a temporary file
-    elif "renamed" in f and not to and not fr:
+    elif "renamed" in f and not to and not fr and not g.get("by_app"):
         acts.append("content_modify" if len({e.node for e in g["events"]}) > 1 else "file_move")
     if "modified" in f and "created" not in f and not is_archive and "content_modify" not in acts:
         acts.append("content_modify")
@@ -564,7 +592,8 @@ def _judge_unit(u, ctx, office, sfl, proposals, unresolved_agent, agent_paths, u
     related = [path] + [x for l in links for x in l if x != path]
     bm = [b for p in dict.fromkeys(related) for b in office.get(p, [])]
     tot, gui = _focus_summary(ctx, g["t0"], g["t1"]) if g else ({}, {})
-    can = {a: s for a, s in gui.items() if gui_can(a, action, ext_of(path))}
+    writer = g["app_save"][0] if g and g["app_save"] and action == "content_modify" else None
+    can = {a: s for a, s in gui.items() if gui_can(a, action, ext_of(path), writer)}
     managed = program_path(path)
     # The original location in the Trash is written by Finder, so a script in the folder does not explain it.
     ran = [d for a, b, w, d in ctx.agent_runs if path.startswith(w) and _overlap(a, b, g["t0"], g["t1"])] if g and g["t1"] and not u["origin"] else []
@@ -587,6 +616,10 @@ def _judge_unit(u, ctx, office, sfl, proposals, unresolved_agent, agent_paths, u
     ev["why_missing"] = {}
     if gui and not can:
         ev["why_missing"]["gui_focus"] = "only apps that cannot perform this action were in focus: " + ", ".join(sorted(gui))
+    if writer and not can:
+        ev["why_missing"]["gui_focus"] = "the file was saved by %s, which was not in focus" % writer
+    if action == "volume_op":
+        ev["why_missing"]["gui_focus"] = "app focus does not count for a mount point; the system also creates and removes them"
     if u["candidates"]:
         ev["why_missing"]["shell_fse"] = "%d windows fit; the history has no time to choose one" % len(u["candidates"])
     r = judge(ev)
@@ -621,8 +654,10 @@ def _judge_unit(u, ctx, office, sfl, proposals, unresolved_agent, agent_paths, u
     state = final_state(ctx, path)
     if g and g.get("saved_with") and action == "content_modify":
         notes.append("Office owner file in the same window: %s; the saved value is not recorded" % g["saved_with"])
+    if writer:
+        notes.append("saved by the sandboxed app %s, which exchanged the file with %s; the saved value is not recorded" % g["app_save"])
     if not cs and action == "volume_op":
-        notes.append("the volume disappeared; ejecting, unplugging and shutdown leave the same record")
+        notes.append("the volume disappeared; ejecting, unplugging, sleep and shutdown leave the same record")
     if not cs and action == "archive":
         notes.append("an archive file was created; the tool and its contents are not recorded")
     mixed = window_company(u, ctx)

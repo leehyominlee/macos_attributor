@@ -120,6 +120,10 @@ _NOISE = re.compile(r"/(?:Library/(?!Application Support/com\.apple\.sharedfilel
                     r"\.codex/|\.claude/|\.gemini/|\.antigravity|\.git/|\.vscode/|[^/]+\.app/|\.zsh_sessions/|\.Spotlight|\.fseventsd|DCCollection_)")
 
 
+# Where a sandboxed app writes a document before it exchanges it with the file being saved. Group 1: the app.
+SANDBOX_SAVE = re.compile(r"^/Users/[^/]+/Library/Containers/([^/]+)/Data/tmp/TemporaryItems/NSIRD_[^/]+/[^/]+$")
+
+
 def _read_file(p):
     with open(p, "rb") as f:
         return f.read()
@@ -191,12 +195,16 @@ def c_fsevents(sources, rep, ctx, want=None, exclude=None):
                 keep = session or (not noise and (full.startswith(("/Users/", "/Volumes/", "/private/tmp/"))))
                 if want is not None and not session:
                     keep = bool(keep and want.search(full))
-                if not keep:
+                save = not keep and fl & 0x8 and SANDBOX_SAVE.match(full)
+                if not keep and not save:
                     continue
                 e = Event(None, "os", "os.fsevents", "fs_event", full, "log " + name, paths=[full],
                           t0=prev if trusted else None, t1=mt if trusted else None,
                           flags=fse_flags(fl), node=node, eid=eid)
-                ev.append(e)
+                if save:                        # only links the names of one file; not a finding
+                    ctx.saves.setdefault((node, name), []).append(e)
+                else:
+                    ev.append(e)
             prev = mt
         got = True
         total += n
