@@ -78,6 +78,7 @@ class Context:
         self.collected = {}                    # agent -> reason its session store counts as collected
         self.unread = set()                    # agents whose session store was found but gave no session
         self.deleted = []                      # signs of session deletion
+        self.deleted_by = {}                   # sign -> latest time of the deletion, None if unknown
         self.sessions = []                     # agent identification per session
         self.available = set()                 # evidence sources that were collected
         self.windows_trusted = True

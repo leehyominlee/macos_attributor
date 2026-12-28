@@ -17,7 +17,7 @@ from urllib.parse import unquote
 
 # ═════ afa/config.py ═════
 
-VERSION = "3.9"
+VERSION = "3.10"
 KST = 9 * 3600
 DISPLAY_TZ = timezone(timedelta(seconds=KST))
 
@@ -1450,6 +1450,7 @@ class Context:
         self.collected = {}                    # agent -> reason its session store counts as collected
         self.unread = set()                    # agents whose session store was found but gave no session
         self.deleted = []                      # signs of session deletion
+        self.deleted_by = {}                   # sign -> latest time of the deletion, None if unknown
         self.sessions = []                     # agent identification per session
         self.available = set()                 # evidence sources that were collected
         self.windows_trusted = True
@@ -2660,7 +2661,7 @@ def logical_home(home, root):
 # Everything the verdict depends on is in this section. Frozen by git tag before any comparison
 # with ground truth; bump RULESET when changing it.
 
-RULESET = "v4.3"
+RULESET = "v4.4"
 RULES = {
     "R1": "AI confirmed: agent execution record + FSEvents on the same path in the same time window",
     "R2": "Session record only: agent record without matching FSEvents; actor not confirmed",
@@ -2675,7 +2676,8 @@ RULES = {
     "R6": "Auxiliary only: TCC grants and knowledgeC activity never confirm an actor; a missing record is not counter-evidence",
     "R7a": "Hold: only other operating system records",
     "R7b": "Conflict: user evidence competes with an agent execution, or with an agent command whose result is unknown",
-    "R8": "GUI guard: no GUI confirmation when session records were deleted, not collected or could not be read",
+    "R8": "GUI guard: no GUI confirmation when session records were not collected or could not be read, or were deleted, unless "
+          "the deletion was over before the time window of the change began",
     "R9": "Attempt: blocked or failed commands are not executions; compared with the final file state",
 }
 VERDICT_LABEL = {
@@ -2750,6 +2752,12 @@ def program_path(path):
         return "inside the Library folder"
     package = next((p for p in parts[:-1] if _PACKAGE.search(p)), None)
     return "inside the package %s" % package if package else None
+
+
+def deletion_counts(deleted_by, window_start):
+    """R8: a session file that was gone before the window of a change began cannot have recorded that change.
+    deleted_by is the latest time at which the deletion can have happened. An unknown time always counts."""
+    return deleted_by is None or window_start is None or deleted_by > window_start
 
 
 def judge(ev):
@@ -3022,7 +3030,9 @@ def _norm_cmd(c):
 
 def session_deletion_signs(ctx, events):
     have = {s["session"] for s in ctx.sessions}
-    signs = []
+    signs = {}                                 # text -> latest time of the deletion
+    def add(text, t):
+        signs[text] = None if t is None or signs.get(text, t) is None else max(t, signs.get(text, t))
     for path, es in ctx.fse.items():
         fam = next((f for f, rx in SESSION_FILE if rx.search(path)), None)
         if not fam or ctx.is_foreign(path) or any(h and h in path for h in have):
@@ -3031,14 +3041,14 @@ def session_deletion_signs(ctx, events):
         gone = ("removed" in e.flags and "created" not in e.flags) or (
             nxt and "renamed" in e.flags and not any(rx.search(nxt) for _f, rx in SESSION_FILE))
         if gone:
-            signs.append("%s session file removed (%s, by %s KST; automatic cleanup is possible)"
-                         % (ACTOR_LABEL[fam], path, kst_str(e.t1) or "unknown time"))
+            add("%s session file removed (%s, by %s KST; automatic cleanup is possible)"
+                % (ACTOR_LABEL[fam], path, kst_str(e.t1) or "unknown time"), e.t1)
     for e in events:
         if e.action in ("file_delete", "secure_delete", "trash", "file_move") and not e.foreign and e.status != "attempt":
             for p in e.paths:
                 if any(rx.search(p) for _f, rx in SESSION_STORE):
-                    signs.append("command removing a session store: %s" % e.target[:120])
-    return sorted(set(signs))
+                    add("command removing a session store: %s" % e.target[:120], e.ts)
+    return signs
 
 
 def _holds_files(folder):
@@ -3064,7 +3074,8 @@ def finalize_context(ctx, events, sources):
         if files and fam not in read:
             ctx.unread.add(fam)
             ctx.presence.setdefault(fam, "session files exist")
-    ctx.deleted = session_deletion_signs(ctx, events)
+    ctx.deleted_by = session_deletion_signs(ctx, events)
+    ctx.deleted = sorted(ctx.deleted_by)
 
 
 def session_gaps(ctx):
@@ -3397,6 +3408,7 @@ def _judge_unit(u, ctx, office, sfl, proposals, unresolved_agent, agent_paths, u
     base = path.rsplit("/", 1)[-1]
     rec = [desc(c) for p in dict.fromkeys(related) for c in agent_paths.get(p, [])]
     rec += ["unresolved agent command mentions this name: `%s`" % e.target[:100] for e in unresolved_agent if base in (e.command or "")]
+    deleted = [d for d in ctx.deleted if deletion_counts(ctx.deleted_by.get(d), g["t0"] if g else None)]
     ev = {
         "agent_exec": [desc(c) for c in ex], "agent_unknown": [desc(c) for c in un], "agent_attempt": [desc(c) for c in at],
         "agent_fse": fse_d if ex and g and g["t1"] else [], "shell_fse": fse_d if shell and g and g["t1"] else [], "fse": fse_d, "shell_cmd": [desc(c) for c in shell],
@@ -3404,7 +3416,7 @@ def _judge_unit(u, ctx, office, sfl, proposals, unresolved_agent, agent_paths, u
         "gui_focus": ["%s %ds within %s" % (a, s, window) for a, s in sorted(can.items(), key=lambda x: -x[1])],
         "trash_origin": ["%s from %s" % (e.links[0][1], e.links[0][0]) for e in u["origin"]],
         "human_exec": [desc(c) for c in human], "human_fse": fse_d if human and g and g["t1"] else [], "proposal": [desc(p) for p in match[:3]],
-        "agent_record": rec, "session_deleted": ctx.deleted, "sessions_uncollected": missing_stores,
+        "agent_record": rec, "session_deleted": deleted, "sessions_uncollected": missing_stores,
         "program_path": [managed] if managed else [], "agent_running": ran,
         "cli_ambiguous": [desc(c) for c in u["cli_ambiguous"]], "agents": [c.actor_family for c in ag],
         "proposer": match[0].actor_family if match else None, "unavailable": una,
@@ -3441,6 +3453,8 @@ def _judge_unit(u, ctx, office, sfl, proposals, unresolved_agent, agent_paths, u
         notes.append("relative path resolved from an inferred working directory")
     if u["cli_ambiguous"]:
         notes.append("an untimed shell command may explain this event: " + ev["cli_ambiguous"][0])
+    if r["verdict"] == "USER_GUI_CONFIRMED" and len(deleted) < len(ctx.deleted):
+        notes.append("%d session deletion(s) ended before this window and were not applied (R8)" % (len(ctx.deleted) - len(deleted)))
     state = final_state(ctx, path)
     if g and g.get("saved_with") and action == "content_modify":
         notes.append("Office owner file in the same window: %s; the saved value is not recorded" % g["saved_with"])
@@ -3858,7 +3872,7 @@ def render(events, findings, rep, ctx, outdir, home, host, mem_by_agent=None, li
         '<tr><td colspan="5" class="z">No agent sessions collected</td></tr>'
     rule_rows = "".join("<tr><td>%s</td><td>%s</td></tr>" % (k, esc(v)) for k, v in RULES.items())
     guard = ["Session deletion sign: " + d for d in ctx.deleted] + session_gaps(ctx)
-    guard_html = '<div class="warn">User (GUI) confirmation is disabled (R8).%s</div>' % lst(guard) if guard else ""
+    guard_html = '<div class="warn">User (GUI) confirmation is %s (R8).%s</div>' % ("disabled" if session_gaps(ctx) else "disabled for every change that was not later than the deletion", lst(guard)) if guard else ""
 
     def _ac(v):
         return esc(str(v)) if v else '<span style="color:#bbb">—</span>'

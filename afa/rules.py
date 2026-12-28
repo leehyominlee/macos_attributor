@@ -9,7 +9,7 @@ from .config import ACTOR_LABEL
 # Everything the verdict depends on is in this section. Frozen by git tag before any comparison
 # with ground truth; bump RULESET when changing it.
 
-RULESET = "v4.3"
+RULESET = "v4.4"
 RULES = {
     "R1": "AI confirmed: agent execution record + FSEvents on the same path in the same time window",
     "R2": "Session record only: agent record without matching FSEvents; actor not confirmed",
@@ -24,7 +24,8 @@ RULES = {
     "R6": "Auxiliary only: TCC grants and knowledgeC activity never confirm an actor; a missing record is not counter-evidence",
     "R7a": "Hold: only other operating system records",
     "R7b": "Conflict: user evidence competes with an agent execution, or with an agent command whose result is unknown",
-    "R8": "GUI guard: no GUI confirmation when session records were deleted, not collected or could not be read",
+    "R8": "GUI guard: no GUI confirmation when session records were not collected or could not be read, or were deleted, unless "
+          "the deletion was over before the time window of the change began",
     "R9": "Attempt: blocked or failed commands are not executions; compared with the final file state",
 }
 VERDICT_LABEL = {
@@ -99,6 +100,12 @@ def program_path(path):
         return "inside the Library folder"
     package = next((p for p in parts[:-1] if _PACKAGE.search(p)), None)
     return "inside the package %s" % package if package else None
+
+
+def deletion_counts(deleted_by, window_start):
+    """R8: a session file that was gone before the window of a change began cannot have recorded that change.
+    deleted_by is the latest time at which the deletion can have happened. An unknown time always counts."""
+    return deleted_by is None or window_start is None or deleted_by > window_start
 
 
 def judge(ev):

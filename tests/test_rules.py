@@ -264,6 +264,43 @@ class EndToEnd(Base):
         self.assertEqual((f["verdict"], f["rules"]), ("HOLD", ["R7a", "R8"]))
         self.assertTrue(any("session file removed" in b for b in f["blocked"]))
 
+    def test_R8_deletion_before_the_window(self):
+        """Only a deletion that was over before the window of the change began is ignored."""
+        gone, other = (HOME + "/.claude/projects/p/old.jsonl", flags("removed"), 77), ("private/v", flags("modified"), 2)
+        change = [(D + "a.docx", flags("renamed"), 5), (HOME + "/.Trash/a.docx", flags("renamed"), 5)]
+        def run(*logs):
+            c = self.case().knowledge((at(12), at(14), "com.apple.finder")).trash(("a.docx", "Users/tester/Downloads/", "a.docx"))
+            c.claude(Claude(cwd=HOME + "/Other").tool(at(1), command="ls"))         # another session is still there
+            c.fse(*logs)
+            return c.run()
+        start = (at(0), [other])
+        c = run(start, (at(5), [gone]), (at(10), [other]), (at(15), change))        # earlier
+        f = c.find("a.docx", "trash")
+        self.verdict(f, "USER_GUI_CONFIRMED", "R4")
+        self.assertEqual(len(c.ctx.deleted), 1)                                     # still listed in the report
+        self.assertTrue(any("not applied (R8)" in n for n in f["notes"]))
+        self.verdict(run(start, (at(10), [gone]), (at(15), change)).find("a.docx", "trash"), "USER_GUI_CONFIRMED", "R4")      # up to the start
+        for name, logs in {"same window": (start, (at(10), [other]), (at(15), change + [gone])),
+                           "later": (start, (at(10), [other]), (at(15), change), (at(20), [gone])),
+                           "start of the window unknown": ((at(15), change + [gone]),)}.items():
+            with self.subTest(name):
+                f = run(*logs).find("a.docx", "trash")
+                self.assertEqual((f["verdict"], f["rules"]), ("HOLD", ["R7a", "R8"]))
+
+    def test_R8_removal_command(self):
+        """A command with a time counts from that time; a shell command without a time always counts."""
+        logs = [(at(0), [("private/v", flags("modified"), 2)]), (at(10), [("private/v", flags("modified"), 2)]), (at(15), [(D + "a.docx", flags("removed"), 5)])]
+        def run(t):
+            s = Claude(cwd=HOME + "/Other").tool(at(t), command="rm -rf ~/.codex/sessions")
+            return self.case().knowledge((at(12), at(14), "com.apple.finder")).claude(s).fse(*logs).run()
+        self.verdict(run(3).find("a.docx", "file_delete"), "USER_GUI_CONFIRMED", "R4")
+        self.assertEqual(run(13).find("a.docx", "file_delete")["verdict"], "HOLD")
+
+    def test_R8_unknown_times_count(self):
+        t = at(5)
+        for a, b, want in ((None, t, True), (t, None, True), (None, None, True), (t, t, False), (at(6), t, True), (at(4), t, False)):
+            self.assertEqual(afa.deletion_counts(a, b), want)
+
     def test_R8_store_not_collected(self):
         c = self.gui(focus=False).knowledge((at(1), at(2), "com.openai.codex")).run()
         self.assertEqual(c.find("a.docx", "trash")["verdict"], "HOLD")

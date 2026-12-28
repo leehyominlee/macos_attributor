@@ -102,7 +102,7 @@ def render(events, findings, rep, ctx, outdir, home, host, mem_by_agent=None, li
         '<tr><td colspan="5" class="z">No agent sessions collected</td></tr>'
     rule_rows = "".join("<tr><td>%s</td><td>%s</td></tr>" % (k, esc(v)) for k, v in RULES.items())
     guard = ["Session deletion sign: " + d for d in ctx.deleted] + session_gaps(ctx)
-    guard_html = '<div class="warn">User (GUI) confirmation is disabled (R8).%s</div>' % lst(guard) if guard else ""
+    guard_html = '<div class="warn">User (GUI) confirmation is %s (R8).%s</div>' % ("disabled" if session_gaps(ctx) else "disabled for every change that was not later than the deletion", lst(guard)) if guard else ""
 
     def _ac(v):
         return esc(str(v)) if v else '<span style="color:#bbb">—</span>'

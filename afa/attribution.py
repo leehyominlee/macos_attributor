@@ -8,7 +8,7 @@ from .paths import in_trash, is_glob
 from .context import AI_APPS, GUI_APPS, SESSION_FILE, SESSION_STORE, TERMINAL_APPS
 from .collect_os import _NOISE
 from .commands import _PREFIX_CMDS, _VERBS
-from .rules import RULESET, gui_can, judge, program_path
+from .rules import RULESET, deletion_counts, gui_can, judge, program_path
 
 # ── file system episodes ──
 
@@ -193,7 +193,9 @@ def _norm_cmd(c):
 
 def session_deletion_signs(ctx, events):
     have = {s["session"] for s in ctx.sessions}
-    signs = []
+    signs = {}                                 # text -> latest time of the deletion
+    def add(text, t):
+        signs[text] = None if t is None or signs.get(text, t) is None else max(t, signs.get(text, t))
     for path, es in ctx.fse.items():
         fam = next((f for f, rx in SESSION_FILE if rx.search(path)), None)
         if not fam or ctx.is_foreign(path) or any(h and h in path for h in have):
@@ -202,14 +204,14 @@ def session_deletion_signs(ctx, events):
         gone = ("removed" in e.flags and "created" not in e.flags) or (
             nxt and "renamed" in e.flags and not any(rx.search(nxt) for _f, rx in SESSION_FILE))
         if gone:
-            signs.append("%s session file removed (%s, by %s KST; automatic cleanup is possible)"
-                         % (ACTOR_LABEL[fam], path, kst_str(e.t1) or "unknown time"))
+            add("%s session file removed (%s, by %s KST; automatic cleanup is possible)"
+                % (ACTOR_LABEL[fam], path, kst_str(e.t1) or "unknown time"), e.t1)
     for e in events:
         if e.action in ("file_delete", "secure_delete", "trash", "file_move") and not e.foreign and e.status != "attempt":
             for p in e.paths:
                 if any(rx.search(p) for _f, rx in SESSION_STORE):
-                    signs.append("command removing a session store: %s" % e.target[:120])
-    return sorted(set(signs))
+                    add("command removing a session store: %s" % e.target[:120], e.ts)
+    return signs
 
 
 def _holds_files(folder):
@@ -235,7 +237,8 @@ def finalize_context(ctx, events, sources):
         if files and fam not in read:
             ctx.unread.add(fam)
             ctx.presence.setdefault(fam, "session files exist")
-    ctx.deleted = session_deletion_signs(ctx, events)
+    ctx.deleted_by = session_deletion_signs(ctx, events)
+    ctx.deleted = sorted(ctx.deleted_by)
 
 
 def session_gaps(ctx):
@@ -568,6 +571,7 @@ def _judge_unit(u, ctx, office, sfl, proposals, unresolved_agent, agent_paths, u
     base = path.rsplit("/", 1)[-1]
     rec = [desc(c) for p in dict.fromkeys(related) for c in agent_paths.get(p, [])]
     rec += ["unresolved agent command mentions this name: `%s`" % e.target[:100] for e in unresolved_agent if base in (e.command or "")]
+    deleted = [d for d in ctx.deleted if deletion_counts(ctx.deleted_by.get(d), g["t0"] if g else None)]
     ev = {
         "agent_exec": [desc(c) for c in ex], "agent_unknown": [desc(c) for c in un], "agent_attempt": [desc(c) for c in at],
         "agent_fse": fse_d if ex and g and g["t1"] else [], "shell_fse": fse_d if shell and g and g["t1"] else [], "fse": fse_d, "shell_cmd": [desc(c) for c in shell],
@@ -575,7 +579,7 @@ def _judge_unit(u, ctx, office, sfl, proposals, unresolved_agent, agent_paths, u
         "gui_focus": ["%s %ds within %s" % (a, s, window) for a, s in sorted(can.items(), key=lambda x: -x[1])],
         "trash_origin": ["%s from %s" % (e.links[0][1], e.links[0][0]) for e in u["origin"]],
         "human_exec": [desc(c) for c in human], "human_fse": fse_d if human and g and g["t1"] else [], "proposal": [desc(p) for p in match[:3]],
-        "agent_record": rec, "session_deleted": ctx.deleted, "sessions_uncollected": missing_stores,
+        "agent_record": rec, "session_deleted": deleted, "sessions_uncollected": missing_stores,
         "program_path": [managed] if managed else [], "agent_running": ran,
         "cli_ambiguous": [desc(c) for c in u["cli_ambiguous"]], "agents": [c.actor_family for c in ag],
         "proposer": match[0].actor_family if match else None, "unavailable": una,
@@ -612,6 +616,8 @@ def _judge_unit(u, ctx, office, sfl, proposals, unresolved_agent, agent_paths, u
         notes.append("relative path resolved from an inferred working directory")
     if u["cli_ambiguous"]:
         notes.append("an untimed shell command may explain this event: " + ev["cli_ambiguous"][0])
+    if r["verdict"] == "USER_GUI_CONFIRMED" and len(deleted) < len(ctx.deleted):
+        notes.append("%d session deletion(s) ended before this window and were not applied (R8)" % (len(ctx.deleted) - len(deleted)))
     state = final_state(ctx, path)
     if g and g.get("saved_with") and action == "content_modify":
         notes.append("Office owner file in the same window: %s; the saved value is not recorded" % g["saved_with"])
