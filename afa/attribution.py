@@ -439,6 +439,7 @@ def attribute(events, ctx):
                 shared.setdefault((u["path"], _win_key(u["g"])), {}).setdefault(k, set()).add(kst_str(c.ts))
     ctx.idle_sessions = uncollected_session_activity(ctx)
     ctx.agent_runs = agent_runs(events, ctx)
+    ctx.agent_times = [(e.ts, e.actor_family) for e in events if e.layer == "agent" and e.ts and not e.foreign and e.actor_family in AGENTS]
     for u in units:
         u["shared"] = shared.get((u["path"], _win_key(u["g"])), {}) if u["g"] else {}
         findings.append(_judge_unit(u, ctx, office, sfl, proposals, unresolved_agent, agent_paths, una, missing_stores))
@@ -565,6 +566,9 @@ _TCC_FOLDER = {"Downloads": "kTCCServiceSystemPolicyDownloadsFolder", "Desktop":
                "Documents": "kTCCServiceSystemPolicyDocumentsFolder"}
 
 
+AGENTS = ("codex", "claude-code", "antigravity", "claude-chat")
+
+
 def _judge_unit(u, ctx, office, sfl, proposals, unresolved_agent, agent_paths, una, missing_stores):
     path, action, g, cs = u["path"], u["action"], u["g"], u["claims"]
     links = [l for c in cs for l in c.links if path in l] + [tuple(e.links[0]) for e in u["origin"]]
@@ -649,7 +653,7 @@ def _judge_unit(u, ctx, office, sfl, proposals, unresolved_agent, agent_paths, u
         notes.append("relative path resolved from an inferred working directory")
     if u["cli_ambiguous"]:
         notes.append("an untimed shell command may explain this event: " + ev["cli_ambiguous"][0])
-    if r["verdict"] == "USER_GUI_CONFIRMED" and len(deleted) < len(ctx.deleted):
+    if r["verdict"] == "USER_GUI_PRESUMED" and len(deleted) < len(ctx.deleted):
         notes.append("%d session deletion(s) ended before this window and were not applied (R8)" % (len(ctx.deleted) - len(deleted)))
     state = final_state(ctx, path)
     if g and g.get("saved_with") and action == "content_modify":
@@ -663,6 +667,10 @@ def _judge_unit(u, ctx, office, sfl, proposals, unresolved_agent, agent_paths, u
     mixed = window_company(u, ctx)
     if mixed:
         notes.append("WARNING mixed window: %s. FSEvents give no separate times, so they do not show which actor made this change" % "; ".join(mixed))
+    # R4 names no actor directly, and some agents can operate the screen, so the reader is told which agents were active.
+    active = sorted({ACTOR_LABEL[a] for t, a in ctx.agent_times if _overlap(t, t, g["t0"], g["t1"])}) if g and g["t1"] and r["verdict"] == "USER_GUI_PRESUMED" else []
+    if active:
+        notes.append("WARNING agent active in this window: %s. The GUI records do not show who operated the GUI" % ", ".join(active))
     clocks = list(dict.fromkeys(c.clock for c in cs if c.clock))
     if clocks:
         notes.append("WARNING time mismatch: %s. The time used for this finding may have been altered" % "; ".join(clocks))
@@ -698,7 +706,7 @@ def _judge_unit(u, ctx, office, sfl, proposals, unresolved_agent, agent_paths, u
               "action_label": ACTION_LABEL[action] + (" (edited content)" if edited else ""), "time": iso(ts), "time_kst": kst_str(ts),
               "window": [iso(g["t0"]), iso(g["t1"])] if g else [None, None], "window_kst": window if g else "",
               "inputs": sorted({i for c in cs for i in c.inputs}), "commands": list(dict.fromkeys(c.target for c in cs)),
-              "final_state": state, "auxiliary": aux, "notes": notes, "mixed_window": mixed, "ruleset": RULESET,
+              "final_state": state, "auxiliary": aux, "notes": notes, "mixed_window": mixed, "agent_activity": active, "ruleset": RULESET,
               "content_changed_by_copy": bool(edited), "time_mismatch": clocks,
               "execution_blocked": any(c.reason and c.reason.startswith("blocked") for c in at),
               "refusal_present": any(c.ts and (a is None or a <= c.ts) and (b is None or c.ts < b)

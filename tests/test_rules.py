@@ -46,11 +46,11 @@ class AllCombinations(unittest.TestCase):
                 self.assertTrue(h["shell_cmd"] and h["shell_fse"], h)
             if r["verdict"] == "SHELL_RECORD_ONLY":
                 self.assertTrue(h["shell_cmd"] and not h["shell_fse"], h)
-            if r["verdict"] == "USER_GUI_CONFIRMED":
+            if r["verdict"] == "USER_GUI_PRESUMED":
                 self.assertTrue((h["office"] or h["gui_focus"]) and (h["trash_origin"] or h["fse"]), h)
                 self.assertFalse(h["agent_record"] or h["session_deleted"] or h["cli_ambiguous"] or user, h)
-            self.assertEqual(r["confirmed"], r["verdict"] in afa.CONFIRMED)
-            if r["confirmed"]:                  # no confirmation without a record outside the sessions and the history
+            self.assertEqual((r["confirmed"], r["level"] == "presumed"), (r["verdict"] in afa.CONFIRMED, r["verdict"] == "USER_GUI_PRESUMED"))
+            if r["level"] != "none":            # no actor without a record outside the sessions and the history
                 self.assertTrue(h["fse"] or h["trash_origin"], h)
 
 
@@ -60,10 +60,10 @@ class RuleEngine(unittest.TestCase):
         "R1": ({"agent_exec": ["x"], "agent_fse": ["x"], "fse": ["x"], "agents": ["codex"], "agent_record": ["x"]}, "AI_CONFIRMED",
                {"agent_fse": "SESSION_RECORD_ONLY", "agent_exec": "HOLD"}),
         "R3": ({"shell_cmd": ["x"], "shell_fse": ["x"], "fse": ["x"]}, "USER_CLI_CONFIRMED", {"shell_cmd": "HOLD", "shell_fse": "SHELL_RECORD_ONLY"}),
-        "R4 office+fse": ({"office": ["x"], "fse": ["x"]}, "USER_GUI_CONFIRMED", {"office": "HOLD", "fse": "HOLD"}),
-        "R4 office+trash": ({"office": ["x"], "trash_origin": ["x"]}, "USER_GUI_CONFIRMED", {"office": "HOLD", "trash_origin": "HOLD"}),
-        "R4 focus+fse": ({"gui_focus": ["x"], "fse": ["x"]}, "USER_GUI_CONFIRMED", {"gui_focus": "HOLD", "fse": "HOLD"}),
-        "R4 focus+trash": ({"gui_focus": ["x"], "trash_origin": ["x"]}, "USER_GUI_CONFIRMED", {"gui_focus": "HOLD", "trash_origin": "HOLD"}),
+        "R4 office+fse": ({"office": ["x"], "fse": ["x"]}, "USER_GUI_PRESUMED", {"office": "HOLD", "fse": "HOLD"}),
+        "R4 office+trash": ({"office": ["x"], "trash_origin": ["x"]}, "USER_GUI_PRESUMED", {"office": "HOLD", "trash_origin": "HOLD"}),
+        "R4 focus+fse": ({"gui_focus": ["x"], "fse": ["x"]}, "USER_GUI_PRESUMED", {"gui_focus": "HOLD", "fse": "HOLD"}),
+        "R4 focus+trash": ({"gui_focus": ["x"], "trash_origin": ["x"]}, "USER_GUI_PRESUMED", {"gui_focus": "HOLD", "trash_origin": "HOLD"}),
         "R5": ({"proposal": ["x"], "human_exec": ["x"], "human_fse": ["x"], "fse": ["x"], "proposer": "claude-code"}, "AI_WRITTEN_USER_EXECUTED",
                {"proposal": "HOLD", "human_exec": "HOLD", "human_fse": "SESSION_RECORD_ONLY"}),
     }
@@ -73,19 +73,20 @@ class RuleEngine(unittest.TestCase):
             with self.subTest(rule=name):
                 r = afa.judge(ev)
                 self.assertEqual(r["verdict"], verdict)
-                self.assertTrue(r["confirmed"] and r["satisfied"] and r["rules"])
+                self.assertEqual(r["level"], "presumed" if name.startswith("R4") else "confirmed")
+                self.assertTrue(r["satisfied"] and r["rules"])
             for key, expected in removals.items():
                 with self.subTest(rule=name, removed=key):
                     e = copy.deepcopy(ev); e.pop(key)
                     r = afa.judge(e)
                     self.assertEqual(r["verdict"], expected)
-                    self.assertFalse(r["confirmed"])
+                    self.assertEqual(r["level"], "none")
                     if key not in ("agent_exec",):
                         self.assertTrue(any(afa.EVIDENCE[key] in m for m in r["missing"]), r["missing"])
 
     def test_gui_is_blocked(self):
         base = {"office": ["x"], "gui_focus": ["x"], "trash_origin": ["x"], "fse": ["x"]}
-        self.assertEqual(afa.judge(base)["verdict"], "USER_GUI_CONFIRMED")
+        self.assertEqual(afa.judge(base)["verdict"], "USER_GUI_PRESUMED")
         for k in ("agent_record", "session_deleted", "sessions_uncollected", "cli_ambiguous", "program_path", "agent_running"):
             with self.subTest(block=k):
                 r = afa.judge(dict(base, **{k: ["reason"]}))
@@ -189,8 +190,8 @@ class EndToEnd(Base):
 
     def test_R4_gui_and_removals(self):
         T, F = True, False
-        for o, k, t, e, want in [(T, T, T, T, "USER_GUI_CONFIRMED"), (F, T, T, T, "USER_GUI_CONFIRMED"), (T, F, T, T, "USER_GUI_CONFIRMED"),
-                                 (T, T, F, T, "USER_GUI_CONFIRMED"), (T, T, T, F, "USER_GUI_CONFIRMED"), (F, F, T, T, "HOLD")]:
+        for o, k, t, e, want in [(T, T, T, T, "USER_GUI_PRESUMED"), (F, T, T, T, "USER_GUI_PRESUMED"), (T, F, T, T, "USER_GUI_PRESUMED"),
+                                 (T, T, F, T, "USER_GUI_PRESUMED"), (T, T, T, F, "USER_GUI_PRESUMED"), (F, F, T, T, "HOLD")]:
             with self.subTest(office=o, focus=k, trash=t, fse=e):
                 f = self.gui(o, k, t, e).run().find("a.docx", "trash")
                 self.assertEqual(f["verdict"], want, f)
@@ -198,7 +199,7 @@ class EndToEnd(Base):
 
     def test_R4_blocked_by_agent_record(self):
         c = self.gui().claude(Claude().tool(at(300), command="mv a.docx ~/.Trash/")).run()
-        self.assertNotIn("USER_GUI_CONFIRMED", [f["verdict"] for f in c.findings])
+        self.assertNotIn("USER_GUI_PRESUMED", [f["verdict"] for f in c.findings])
 
     def one(self, path, action, app, *fl, extra=(), agent=None, trash=None):
         c = self.case().knowledge((at(2), at(4), app)).fse((at(0), [("private/v", flags("modified"), 2)]), (at(5), [(path, flags(*fl), 5)] + list(extra)))
@@ -217,7 +218,7 @@ class EndToEnd(Base):
                 (finder, "file_copy", "a.docx", ["created", "cloned"], True), (finder, "archive", "a.zip", ["created"], True)]:
             with self.subTest(app=app, action=action, name=name):
                 f = self.one(D + name, action, app, *fl)
-                self.assertEqual(f["verdict"], "USER_GUI_CONFIRMED" if ok else "HOLD", f)
+                self.assertEqual(f["verdict"], "USER_GUI_PRESUMED" if ok else "HOLD", f)
                 if not ok:
                     self.assertTrue(any("cannot perform this action" in m for m in f["missing"]), f["missing"])
 
@@ -227,7 +228,7 @@ class EndToEnd(Base):
                 f = self.one(p, "file_delete", "com.apple.finder", "removed")
                 self.assertEqual(f["verdict"], "HOLD")
                 self.assertTrue(any("written by programs" in b for b in f["blocked"]), f["blocked"])
-        self.verdict(self.one(HOME + "/.Trash/a.docx", "trash_empty", "com.apple.finder", "removed"), "USER_GUI_CONFIRMED", "R4")
+        self.verdict(self.one(HOME + "/.Trash/a.docx", "trash_empty", "com.apple.finder", "removed"), "USER_GUI_PRESUMED", "R4")
 
     def test_R4_by_product_of_an_agent_script(self):
         run = lambda t, cwd=D[:-1]: Claude(cwd=cwd).tool(at(t), command="python3 render.py")
@@ -235,9 +236,16 @@ class EndToEnd(Base):
         f = go(run(3))
         self.assertEqual(f["verdict"], "HOLD")
         self.assertTrue(any("agent script or program ran in this folder" in b for b in f["blocked"]))
-        self.verdict(go(run(60)), "USER_GUI_CONFIRMED", "R4")                      # another window
-        self.verdict(go(run(3, HOME + "/Other")), "USER_GUI_CONFIRMED", "R4")      # another folder
-        self.verdict(go(run(3, HOME)), "USER_GUI_CONFIRMED", "R4")                 # the home folder is too wide
+        self.verdict(go(run(60)), "USER_GUI_PRESUMED", "R4")                      # another window
+        self.verdict(go(run(3, HOME + "/Other")), "USER_GUI_PRESUMED", "R4")      # another folder
+        self.verdict(go(run(3, HOME)), "USER_GUI_PRESUMED", "R4")                 # the home folder is too wide
+
+    def test_R4_warns_when_an_agent_was_active_in_the_window(self):
+        go = lambda t: self.one(D + "a.docx", "file_delete", "com.apple.finder", "removed", agent=Claude(cwd=HOME + "/Other").tool(at(t), command="ls"))
+        near, far = go(3), go(60)
+        for f, want in ((near, ["Claude(Code)"]), (far, [])):
+            self.verdict(f, "USER_GUI_PRESUMED", "R4")                             # a warning never changes the verdict
+            self.assertEqual((f["agent_activity"], any("agent active in this window" in n for n in f["notes"])), (want, bool(want)))
 
     def test_which_commands_leave_by_products(self):
         for cmd, want in (("ls -la && find . -type l -delete", False), ("LANG=C sudo rm a.docx; cat b | wc -l", False), ("python3 x.py", True),
@@ -247,7 +255,7 @@ class EndToEnd(Base):
     def test_R4_put_back_record_outweighs_a_running_script(self):
         f = self.one(D + "a.docx", "trash", "com.apple.finder", "renamed", extra=[(HOME + "/.Trash/a.docx", flags("renamed"), 5)],
                      agent=Claude().tool(at(3), command="python3 render.py"), trash=("a.docx", "Users/tester/Downloads/", "a.docx"))
-        self.verdict(f, "USER_GUI_CONFIRMED", "R4")
+        self.verdict(f, "USER_GUI_PRESUMED", "R4")
 
     def test_program_path(self):
         for p, managed in ((D + "a.docx", False), (HOME + "/.Trash/a.docx", False), (HOME + "/.Trash/.env", True), ("/Volumes/U/.Trashes/501/a.pdf", False),
@@ -276,10 +284,10 @@ class EndToEnd(Base):
         start = (at(0), [other])
         c = run(start, (at(5), [gone]), (at(10), [other]), (at(15), change))        # earlier
         f = c.find("a.docx", "trash")
-        self.verdict(f, "USER_GUI_CONFIRMED", "R4")
+        self.verdict(f, "USER_GUI_PRESUMED", "R4")
         self.assertEqual(len(c.ctx.deleted), 1)                                     # still listed in the report
         self.assertTrue(any("not applied (R8)" in n for n in f["notes"]))
-        self.verdict(run(start, (at(10), [gone]), (at(15), change)).find("a.docx", "trash"), "USER_GUI_CONFIRMED", "R4")      # up to the start
+        self.verdict(run(start, (at(10), [gone]), (at(15), change)).find("a.docx", "trash"), "USER_GUI_PRESUMED", "R4")      # up to the start
         for name, logs in {"same window": (start, (at(10), [other]), (at(15), change + [gone])),
                            "later": (start, (at(10), [other]), (at(15), change), (at(20), [gone])),
                            "start of the window unknown": ((at(15), change + [gone]),)}.items():
@@ -293,7 +301,7 @@ class EndToEnd(Base):
         def run(t):
             s = Claude(cwd=HOME + "/Other").tool(at(t), command="rm -rf ~/.codex/sessions")
             return self.case().knowledge((at(12), at(14), "com.apple.finder")).claude(s).fse(*logs).run()
-        self.verdict(run(3).find("a.docx", "file_delete"), "USER_GUI_CONFIRMED", "R4")
+        self.verdict(run(3).find("a.docx", "file_delete"), "USER_GUI_PRESUMED", "R4")
         self.assertEqual(run(13).find("a.docx", "file_delete")["verdict"], "HOLD")
 
     def test_R8_unknown_times_count(self):
@@ -342,16 +350,16 @@ class EndToEnd(Base):
 
     def test_R8_empty_store_blocks_only_an_agent_that_was_used(self):
         self.assertEqual(self.volume("codex", None, focus=True)[0]["verdict"], "HOLD")
-        self.assertEqual(self.volume("codex", None, focus=False)[0]["verdict"], "USER_GUI_CONFIRMED")
-        self.assertEqual(self.volume()[0]["verdict"], "USER_GUI_CONFIRMED")
+        self.assertEqual(self.volume("codex", None, focus=False)[0]["verdict"], "USER_GUI_PRESUMED")
+        self.assertEqual(self.volume()[0]["verdict"], "USER_GUI_PRESUMED")
 
     def test_R8_does_not_block_when_the_sessions_were_read(self):
         f, ctx = self.volume("claude-code", "session")
-        self.assertEqual((f["verdict"], ctx.unread), ("USER_GUI_CONFIRMED", set()))
+        self.assertEqual((f["verdict"], ctx.unread), ("USER_GUI_PRESUMED", set()))
 
     def test_R8_unread_store_in_a_loose_collection(self):
         c = self.gui()
-        self.assertEqual(c.run().find("a.docx", "trash")["verdict"], "USER_GUI_CONFIRMED")
+        self.assertEqual(c.run().find("a.docx", "trash")["verdict"], "USER_GUI_PRESUMED")
         d = c.path("Claude", "IndexedDB", "https_claude.ai_0.indexeddb.leveldb")
         os.makedirs(d)
         with open(os.path.join(d, "000003.log"), "wb") as f:
@@ -453,8 +461,8 @@ class EndToEnd(Base):
         def build(cond):
             c = self.case().office((D + "x/a.docx", at(4))).fse((at(5), [(D + "x/a.docx", flags("removed"), 5)]))
             return c.claude(Claude().tool(at(3), command="find ~/Downloads/x %s -delete" % cond)).run().find("x/a.docx", "file_delete")
-        self.assertNotEqual(build("-mtime +1")["verdict"], "USER_GUI_CONFIRMED")
-        self.verdict(build("-type l"), "USER_GUI_CONFIRMED", "R4")
+        self.assertNotEqual(build("-mtime +1")["verdict"], "USER_GUI_PRESUMED")
+        self.verdict(build("-type l"), "USER_GUI_PRESUMED", "R4")
 
     def test_mixed_window_warning_keeps_the_verdict(self):
         s = Claude().tool(at(3), command="touch -t 202601010000 a.docx")
@@ -627,7 +635,7 @@ class V31(Base):
 
     def test_office_save_is_a_content_change(self):
         f = self.save().find(self.W, "content_modify")
-        self.verdict(f, "USER_GUI_CONFIRMED", "R4")
+        self.verdict(f, "USER_GUI_PRESUMED", "R4")
         self.assertEqual(f["window"][1], at(10).isoformat())
         self.assertTrue(any("owner file" in n for n in f["notes"]))
 
@@ -728,7 +736,7 @@ class V45(Base):
 
     def test_sandboxed_save_is_one_content_change(self):
         c = self.save()
-        self.assertEqual(self.acts(c), [("content_modify", "USER_GUI_CONFIRMED")])
+        self.assertEqual(self.acts(c), [("content_modify", "USER_GUI_PRESUMED")])
         f = c.find(self.F, "content_modify")
         self.assertEqual((f["rules"], f["linked_paths"], f["renames"]), (["R4"], [], []))
         self.assertTrue(any("com.apple.TextEdit" in n for n in f["notes"]))
@@ -737,7 +745,7 @@ class V45(Base):
     def test_other_temporary_name_and_event_order(self):
         """Excel: another name in the container, no .sb- file, and event IDs in the opposite order."""
         x, t = D + "b.xlsx", HOME + "/Library/Containers/com.microsoft.Excel/Data/tmp/TemporaryItems/NSIRD_Excel_E9lkMg/77156A10.MACTF"
-        for app, verdict in (("com.microsoft.Excel", "USER_GUI_CONFIRMED"), ("com.apple.TextEdit", "HOLD")):
+        for app, verdict in (("com.microsoft.Excel", "USER_GUI_PRESUMED"), ("com.apple.TextEdit", "HOLD")):
             c = self.case().knowledge((at(6), at(8), app)).fse((at(5), [(x, flags("created"), 5)]), (at(10), [
                 (x, flags("renamed", "xattr_mod"), 9), (x, flags("renamed", "xattr_mod"), 5),
                 (t, flags("created", "inode_meta_mod", "renamed", "modified"), 9), (t, flags("removed", "renamed"), 5)])).run()
@@ -755,7 +763,7 @@ class V45(Base):
     def test_one_trace_of_the_old_file_is_enough(self):
         for gone in ("sb", "temp old"):
             with self.subTest(without=gone):
-                self.assertEqual(self.acts(self.save(gone)), [("content_modify", "USER_GUI_CONFIRMED")])
+                self.assertEqual(self.acts(self.save(gone)), [("content_modify", "USER_GUI_PRESUMED")])
 
     def test_focus_must_be_the_app_that_wrote_the_file(self):
         for app in ("com.microsoft.Word", "com.apple.finder"):

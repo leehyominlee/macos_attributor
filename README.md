@@ -3,6 +3,10 @@
 Attributes file actions on macOS to the user or to an AI agent (Claude Code, Claude Cowork, Codex, Antigravity).
 Every finding lists the evidence that was met, the evidence that is missing and the rule that was applied.
 
+Findings have two levels. **Confirmed**: a record of who gave the command matches a change to the same file.
+**Presumed** (user, GUI): the records show that a GUI was used, not who used it. A warning is added when an agent was
+active in the same time window.
+
 ## Use
 
 `afa_live_v3.py` is a single file with no required dependencies (Python 3.9 or later).

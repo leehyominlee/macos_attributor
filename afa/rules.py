@@ -9,33 +9,34 @@ from .config import ACTOR_LABEL
 # Everything the verdict depends on is in this section. Frozen by git tag before any comparison
 # with ground truth; bump RULESET when changing it.
 
-RULESET = "v4.5"
+RULESET = "v4.5.1"                         # v4.5 with other wording for R4 and R8; the conditions of every rule are the same
 RULES = {
     "R1": "AI confirmed: agent execution record + FSEvents on the same path in the same time window",
     "R2": "Session record only: agent record without matching FSEvents; actor not confirmed",
     "R3a": "User (CLI) confirmed: original command in the interactive shell history + one FSEvents window on the same path that fits it",
     "R3b": "Shell record only: command in the shell history without a single matching FSEvents window; not confirmed",
-    "R4": "User (GUI) confirmed: (Office bookmark or focus of a GUI app that can perform the action) + (Trash original location "
+    "R4": "User (GUI) presumed: (Office bookmark or focus of a GUI app that can perform the action) + (Trash original location "
           "or FSEvents), only when no agent session record exists, for a file the user handles in the GUI, and when no agent "
-          "script or program ran in the folder in the same window",
+          "script or program ran in the folder in the same window. It shows that a GUI was used, not who used it",
     "R5a": "Written by AI, executed by user: command proposed by the agent + execution record with origin:human "
            "+ FSEvents on the same path in the same time window",
     "R5b": "Session record only: proposal and origin:human record without matching FSEvents; not confirmed",
     "R6": "Auxiliary only: TCC grants and knowledgeC activity never confirm an actor; a missing record is not counter-evidence",
     "R7a": "Hold: only other operating system records",
     "R7b": "Conflict: user evidence competes with an agent execution, or with an agent command whose result is unknown",
-    "R8": "GUI guard: no GUI confirmation when session records were not collected or could not be read, or were deleted, unless "
+    "R8": "GUI guard: no GUI presumption when session records were not collected or could not be read, or were deleted, unless "
           "the deletion was over before the time window of the change began",
     "R9": "Attempt: blocked or failed commands are not executions; compared with the final file state",
 }
 VERDICT_LABEL = {
     "AI_CONFIRMED": "AI confirmed", "SESSION_RECORD_ONLY": "Session record only",
     "SHELL_RECORD_ONLY": "Shell record only",
-    "USER_CLI_CONFIRMED": "User (CLI) confirmed", "USER_GUI_CONFIRMED": "User (GUI) confirmed",
+    "USER_CLI_CONFIRMED": "User (CLI) confirmed", "USER_GUI_PRESUMED": "User (GUI) presumed",
     "AI_WRITTEN_USER_EXECUTED": "Written by AI, executed by user", "ATTEMPT_ONLY": "Attempt only",
     "CONFLICT": "Conflict", "HOLD": "Hold",
 }
-CONFIRMED = {"AI_CONFIRMED", "USER_CLI_CONFIRMED", "USER_GUI_CONFIRMED", "AI_WRITTEN_USER_EXECUTED"}
+CONFIRMED = {"AI_CONFIRMED", "USER_CLI_CONFIRMED", "AI_WRITTEN_USER_EXECUTED"}     # a record of who gave the command + the change
+PRESUMED = {"USER_GUI_PRESUMED"}                                                   # a record that a GUI was used + the change
 EVIDENCE = {
     "agent_exec": "agent execution record for this path",
     "agent_fse": "FSEvents on the same path in the agent's execution window",
@@ -162,6 +163,7 @@ def judge(ev):
             miss += ["%s: %s" % (r, m) for m in trace[r]["missing"]]
         return {"verdict": verdict, "label": VERDICT_LABEL[verdict], "rules": rules, "author": author, "executor": executor,
                 "channel": channel, "confirmed": verdict in CONFIRMED,
+                "level": "confirmed" if verdict in CONFIRMED else "presumed" if verdict in PRESUMED else "none",
                 "satisfied": ["%s: %s" % (EVIDENCE[k], "; ".join(map(str, ev[k][:3])) + (" (+%d more)" % (len(ev[k]) - 3) if len(ev[k]) > 3 else ""))
                               for k in EVIDENCE if has(k)],
                 "missing": miss, "blocked": trace["R4"]["blocked_by"] if (actor_side and file_side and verdict != "USER_CLI_CONFIRMED") else [],
@@ -191,7 +193,7 @@ def judge(ev):
     if has("agent_unknown"):
         return out("SESSION_RECORD_ONLY", ["R2"], agent, "Undetermined", "agent session", ["R1"])
     if trace["R4"]["met"]:
-        return out("USER_GUI_CONFIRMED", ["R4"], "User", "User", "GUI", [])
+        return out("USER_GUI_PRESUMED", ["R4"], "User", "User", "GUI", [])
     if has("proposal"):
         return out("HOLD", ["R7a"], "Undetermined", "Undetermined", "unknown", ["R5", "R1", "R3"])
     near = ["R4", "R1", "R3"] if actor_side or file_side else ["R1", "R3", "R4"]

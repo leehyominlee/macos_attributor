@@ -70,7 +70,7 @@ def render(events, findings, rep, ctx, outdir, home, host, mem_by_agent=None, li
                  "agents_present": ctx.presence, "session_stores_collected": ctx.collected, "session_stores_unread": sorted(ctx.unread), "findings": findings})
     esc = _esc
     lst = lambda xs: "<ul>%s</ul>" % "".join("<li>%s</li>" % esc(x) for x in xs) if xs else "—"
-    CLS = {"AI_CONFIRMED": "multi", "USER_CLI_CONFIRMED": "ok", "USER_GUI_CONFIRMED": "ok", "AI_WRITTEN_USER_EXECUTED": "multi",
+    CLS = {"AI_CONFIRMED": "multi", "USER_CLI_CONFIRMED": "ok", "USER_GUI_PRESUMED": "ok", "AI_WRITTEN_USER_EXECUTED": "multi",
            "CONFLICT": "bad"}
 
     def frow(r):
@@ -102,7 +102,7 @@ def render(events, findings, rep, ctx, outdir, home, host, mem_by_agent=None, li
         '<tr><td colspan="5" class="z">No agent sessions collected</td></tr>'
     rule_rows = "".join("<tr><td>%s</td><td>%s</td></tr>" % (k, esc(v)) for k, v in RULES.items())
     guard = ["Session deletion sign: " + d for d in ctx.deleted] + session_gaps(ctx)
-    guard_html = '<div class="warn">User (GUI) confirmation is %s (R8).%s</div>' % ("disabled" if session_gaps(ctx) else "disabled for every change that was not later than the deletion", lst(guard)) if guard else ""
+    guard_html = '<div class="warn">User (GUI) presumption is %s (R8).%s</div>' % ("disabled" if session_gaps(ctx) else "disabled for every change that was not later than the deletion", lst(guard)) if guard else ""
 
     def _ac(v):
         return esc(str(v)) if v else '<span style="color:#bbb">—</span>'
@@ -267,7 +267,7 @@ td.num{text-align:right;font-variant-numeric:tabular-nums;font-weight:600}
 <button class="tb" onclick="show('collect')">Collection</button>
 <button class="tb" onclick="show('rules')">Rules</button>@@MEMTAB@@</div>
 <section class="tab" id="tab-overview">
-<div class="kpi"><div><b>@@NFIND@@</b><span>Findings</span></div><div><b>@@NCONF@@</b><span>Confirmed</span></div>
+<div class="kpi"><div><b>@@NFIND@@</b><span>Findings</span></div><div><b>@@NCONF@@</b><span>Confirmed</span></div><div><b>@@NPRES@@</b><span>Presumed</span></div>
 <div><b>@@NHOLD@@</b><span>On hold</span></div><div><b>@@NEV@@</b><span>Collected events</span></div></div>
 @@GUARD@@
 <h3>Findings by path, action and event window</h3>@@MAIN@@</section>
@@ -295,7 +295,7 @@ var el=document.getElementById('tab-'+id);if(el)el.classList.add('on');}
 show('overview');
 </script></body></html>"""
     sub = {"HOST": esc(host), "HOME": esc(home), "GEN": datetime.now().strftime("%Y-%m-%d %H:%M"), "RULESET": RULESET,
-           "NHOLD": len(hold), "NFIND": len(findings), "NCONF": n_conf, "NEV": len(events), "AGENTTABS": agent_tabs, "GUARD": guard_html,
+           "NHOLD": len(hold), "NFIND": len(findings), "NCONF": n_conf, "NPRES": sum(1 for r in findings if r["level"] == "presumed"), "NEV": len(events), "AGENTTABS": agent_tabs, "GUARD": guard_html,
            "MAIN": table(main), "HOLD": table(hold), "SES": ses_rows, "ACCT": acct_rows, "NACCT": n_acct, "ANCH": anch_rows,
            "AGENTPANELS": agent_panels, "TLNOTE": tl_note, "TL": tl_rows, "ACC": acc_rows, "RULES": rule_rows,
            "MEMTAB": memory_tab_btn, "MEMSECTION": memory_section}
