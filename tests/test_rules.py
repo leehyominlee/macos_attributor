@@ -23,7 +23,7 @@ class Base(unittest.TestCase):
 class AllCombinations(unittest.TestCase):
     """Every combination of evidence, checked against the written rules rather than against the code."""
     KEYS = ["agent_exec", "agent_fse", "agent_unknown", "agent_attempt", "shell_cmd", "shell_fse", "office", "gui_focus", "trash_origin",
-            "fse", "proposal", "human_exec", "human_fse", "agent_record", "session_deleted", "cli_ambiguous"]
+            "fse", "proposal", "human_exec", "human_fse", "agent_record", "session_deleted", "cli_ambiguous", "agent_screen"]
 
     def test_verdicts_follow_the_written_rules(self):
         import itertools
@@ -48,7 +48,7 @@ class AllCombinations(unittest.TestCase):
                 self.assertTrue(h["shell_cmd"] and not h["shell_fse"], h)
             if r["verdict"] == "USER_GUI_PRESUMED":
                 self.assertTrue((h["office"] or h["gui_focus"]) and (h["trash_origin"] or h["fse"]), h)
-                self.assertFalse(h["agent_record"] or h["session_deleted"] or h["cli_ambiguous"] or user, h)
+                self.assertFalse(h["agent_record"] or h["session_deleted"] or h["cli_ambiguous"] or h["agent_screen"] or user, h)
             self.assertEqual((r["confirmed"], r["level"] == "presumed"), (r["verdict"] in afa.CONFIRMED, r["verdict"] == "USER_GUI_PRESUMED"))
             if r["level"] != "none":            # no actor without a record outside the sessions and the history
                 self.assertTrue(h["fse"] or h["trash_origin"], h)
@@ -87,7 +87,7 @@ class RuleEngine(unittest.TestCase):
     def test_gui_is_blocked(self):
         base = {"office": ["x"], "gui_focus": ["x"], "trash_origin": ["x"], "fse": ["x"]}
         self.assertEqual(afa.judge(base)["verdict"], "USER_GUI_PRESUMED")
-        for k in ("agent_record", "session_deleted", "sessions_uncollected", "cli_ambiguous", "program_path", "agent_running"):
+        for k in ("agent_record", "session_deleted", "sessions_uncollected", "cli_ambiguous", "program_path", "agent_running", "agent_screen"):
             with self.subTest(block=k):
                 r = afa.judge(dict(base, **{k: ["reason"]}))
                 self.assertEqual(r["verdict"], "HOLD")
@@ -246,6 +246,27 @@ class EndToEnd(Base):
         for f, want in ((near, ["Claude(Code)"]), (far, [])):
             self.verdict(f, "USER_GUI_PRESUMED", "R4")                             # a warning never changes the verdict
             self.assertEqual((f["agent_activity"], any("agent active in this window" in n for n in f["notes"])), (want, bool(want)))
+
+    def test_R4_not_when_an_agent_operated_the_screen(self):
+        tool = "mcp__remote-devices__computer_app_"
+        go = lambda t, name, app="com.apple.finder", ok=True, **kw: self.one(
+            D + "a.docx", "trash", "com.apple.finder", "renamed", extra=[(HOME + "/.Trash/a.docx", flags("renamed"), 5)],
+            agent=Claude(cwd=HOME + "/Other").tool(at(t), name=name, ok=ok, summary="App: " + app, **kw), trash=("a.docx", "Users/tester/Downloads/", "a.docx"))
+        for args in ((3, tool + "click"), (3, tool + "menu"), (3, tool + "batch"), (3, "mcp__computer-use__left_click_drag", "not recorded")):
+            f = go(*args)
+            self.verdict(f, "HOLD", "R7a")
+            self.assertTrue(any("operated the screen" in b for b in f["blocked"]), f["blocked"])
+        for args in ((60, tool + "click"), (3, tool + "click", "com.microsoft.Word"), (3, tool + "screenshot"), (3, tool + "list_windows"),
+                     (3, tool + "click", "com.apple.finder", False), (3, "mcp__Claude_Browser__computer"), (3, "mcp__remote-devices__computer_request_access")):
+            self.verdict(go(*args), "USER_GUI_PRESUMED", "R4")          # other window or app, only looked, failed, a web page
+        script = lambda cmd: self.one(D + "a.docx", "file_delete", "com.apple.finder", "removed", agent=Claude(cwd=HOME + "/Other").tool(at(3), command=cmd))
+        self.verdict(script("osascript -e 'tell application \"System Events\" to keystroke \"x\"'"), "HOLD", "R7a")
+        self.verdict(script("osascript -e 'tell application \"Finder\" to delete selection'"), "HOLD", "R7a")
+
+    def test_agent_on_the_screen_does_not_weaken_other_rules(self):
+        c = self.case().shell("rm ~/Downloads/a.docx").fse((at(5), [(D + "a.docx", flags("removed"), 5)]))
+        c.claude(Claude().tool(at(3), name="mcp__computer-use__left_click"))
+        self.verdict(c.run().find("a.docx"), "USER_CLI_CONFIRMED", "R3a")
 
     def test_which_commands_leave_by_products(self):
         for cmd, want in (("ls -la && find . -type l -delete", False), ("LANG=C sudo rm a.docx; cat b | wc -l", False), ("python3 x.py", True),

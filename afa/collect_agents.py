@@ -210,9 +210,41 @@ def _tool_shell(ts, source, cmd, state, fam, out="", **kw):
     if m:
         kw["exit_of_last"] = out or ""
     if done:
-        ev = command_events(ts, source, done, state, fam, **dict(kw, exit_of_last=None, status="executed", reason="a later step of the same && chain ran; "
+        ev = command_events(ts, source, done, state, fam, output=out or "", **dict(kw, exit_of_last=None, status="executed", reason="a later step of the same && chain ran; "
                                                                 "the chain then ended with " + (kw.get("reason") or "an error")))
-    return ev + command_events(ts, source, rest, state, fam, **kw)
+    return ev + command_events(ts, source, rest, state, fam, output=out or "", **kw)
+
+
+_OPEN_BOX = re.compile("(?:(?<=[;&|\\s])|^)\u2423+(?=\\s|$)")
+
+
+def _remember_edit(mem, path, tool, inp):
+    """Keeps the text of a file that an edit tool wrote, in case a later command runs it."""
+    old, new, text = inp.get("old_string"), inp.get("new_string"), mem.files.get(path)
+    if tool == "Write":
+        text = inp.get("content")
+    elif tool == "Edit" and text is not None and isinstance(old, str) and isinstance(new, str) and old and old in text:
+        text = text.replace(old, new) if inp.get("replace_all") else text.replace(old, new, 1)
+    else:
+        text = None
+    mem.wrote(path, text)
+
+
+_SCREEN_TOOL = re.compile(r"(?:^|__)computer(?:-use__|_)(\w+)$")
+_LOOKS_ONLY = re.compile(r"(?:app_|computer_)?(?:screenshot|zoom|ax_find|focus|scroll|wait|cursor_position|mouse_move|list\w*|read_\w+|release\w*|"
+                         r"re(?:quest|solve)_\w+|switch_display|open_application)")
+
+
+def screen_control(name, inp):
+    """Bundle id of the app that an agent operated through the screen ("" when the record does not name it), or None for
+    other tools and for calls that only look at the screen. Tools that act inside a web page do not count."""
+    what = json.dumps(inp, ensure_ascii=False) if inp else ""
+    m = _SCREEN_TOOL.search(name)
+    act = m.group(1) if m else str((inp or {}).get("action") or "click") if name == "computer" else None
+    if act is None or _LOOKS_ONLY.fullmatch(act) or (act.endswith("menu") and re.search(r"\bList: ", what)):
+        return None
+    app = re.search(r"\b(?:com|org|net|io|dev|ru)\.[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+", what)
+    return app.group(0) if app else ""
 
 
 def _claude_like(records, source, fam, ctx, sid, fmt, env, aux, vm=None):
@@ -241,7 +273,7 @@ def _claude_like(records, source, fam, ctx, sid, fmt, env, aux, vm=None):
                 text = p.get("text") or ""
                 for cmd in _BASH_INPUT.findall(text):
                     if cmd.strip():         # typed by the user inside the agent UI: not an agent execution
-                        st = ShellState(norm_path(r.get("cwd")), ctx.home)
+                        st = ShellState(norm_path(r.get("cwd")), ctx.home, memory=ctx.memory(fam, sid).copy())
                         human = r.get("origin") == "human"
                         ev += command_events(ts, source, cmd.strip(), st, fam, status="executed" if human else "unknown",
                                              origin="human" if human else "unrecorded", **kw)
@@ -269,7 +301,10 @@ def _claude_like(records, source, fam, ctx, sid, fmt, env, aux, vm=None):
                     cmd = " ".join(map(str, cmd))
                 fpath = inp.get("file_path") or inp.get("notebook_path")
                 if cmd and name.lower() != "str_replace_based_edit_tool":
-                    st = ShellState(norm_path(r.get("cwd")), ctx.home) if vm is None else ShellState(_VM_HOME, _VM_HOME)
+                    st = ShellState(norm_path(r.get("cwd")) if vm is None else _VM_HOME, ctx.home if vm is None else _VM_HOME,
+                                    memory=ctx.memory(fam, sid))
+                    if vm is not None:          # the store puts this mark next to a line break that it removed
+                        cmd = _OPEN_BOX.sub(" ", cmd)
                     got = _tool_shell(ts, source, cmd, st, fam, _text_of(res.get("content")) if res else "", **kw2)
                     ev += got if vm is None else _vm_to_host(got, vm)
                     if status != "executed":
@@ -279,14 +314,17 @@ def _claude_like(records, source, fam, ctx, sid, fmt, env, aux, vm=None):
                     tur = (rr.get("raw") or {}).get("toolUseResult") if rr else None
                     new = name == "Write" and isinstance(tur, dict) and tur.get("type") == "create"
                     full = norm_path(fpath, norm_path(r.get("cwd")), ctx.home)
+                    if status == "executed" and full:
+                        _remember_edit(ctx.memory(fam, sid), full, name, inp)
                     ev.append(Event(ts, "agent", source, "create" if new else "content_modify", fpath, name + " tool", fam,
                                     paths=[full] if full else [], unresolved=[] if full else [fpath], **kw2))
                 elif vm is not None and _menu_action(name, res, ctx.home):
                     act, path, note = _menu_action(name, res, ctx.home)
-                    ev.append(Event(ts, "agent", source, act, note, "GUI control by the agent", fam, paths=[path], command=note, **kw2))
+                    ev.append(Event(ts, "agent", source, act, note, "GUI control by the agent", fam, paths=[path], command=note,
+                                    gui="com.apple.finder", **kw2))
                 else:
                     ev.append(Event(ts, "agent", source, "tool_call", _snippet(name + " " + str(fpath or ""), 160), "tool_use", fam,
-                                    paths=[norm_path(fpath)] if fpath and norm_path(fpath) else [], **kw2))
+                                    paths=[norm_path(fpath)] if fpath and norm_path(fpath) else [], gui=screen_control(name, inp), **kw2))
     return ev
 
 
@@ -356,10 +394,11 @@ def _codex_exec(ev, ctx, source, ts, it, sid, fgn, cwd):
         status, reason = "executed", "exit code %s" % code
     human = str(g("source") or "").lower() in ("user_shell", "usershell", "user")
     a, b = to_utc(g("started_at_ms", "startedAtMs")), to_utc(g("completed_at_ms", "completedAtMs"))
-    st = ShellState(norm_path(g("cwd") or cwd), ctx.home)
     fam = "codex"
+    st = ShellState(norm_path(g("cwd") or cwd), ctx.home, memory=ctx.memory(fam, sid))
     ev += command_events(ts, source, cmd, st, fam, status=status, reason=reason, origin="human" if human else "agent",
-                         session=sid, foreign=fgn, t0=a or ts, t1=b or ts, clock=_clock(ts, a, b))
+                         session=sid, foreign=fgn, t0=a or ts, t1=b or ts, clock=_clock(ts, a, b),
+                         output=str(g("aggregated_output", "aggregatedOutput") or ""))
     if status != "executed" and not human:
         ev.append(Event(ts, "agent", source, "proposal", _snippet(cmd), "command without a successful result", fam,
                         status="proposed", command=cmd, session=sid, foreign=fgn))
@@ -428,7 +467,9 @@ def c_codex(dbs, files, rep, ctx, tmp):
                                        _text_of(it.get("content")), sid, fgn)
                 elif k == "mcptoolcall":
                     ev.append(Event(ts, "agent", "codex.rollout", "tool_call", str(it.get("tool"))[:120], "mcpToolCall", "codex",
-                                    session=sid, foreign=fgn))
+                                    session=sid, foreign=fgn, status="attempt" if str(it.get("status")).lower() == "failed" else "unknown",
+                                    gui=screen_control("mcp__%s__%s" % (it.get("server"), it.get("tool")),
+                                                       it.get("arguments") if isinstance(it.get("arguments"), dict) else {})))
             elif t == "exec_command_end":
                 _codex_exec(ev, ctx, "codex.rollout", ts, p, sid, fgn, cwd)
             elif t == "patch_apply_end":
@@ -560,12 +601,15 @@ def c_antigravity(files, rep, ctx):
                 kw = dict(session=sid, foreign=fgn, origin="agent", status=status, reason=reason, t0=t0, t1=t1)
                 cmd, tgt = unq(a.get("CommandLine") or a.get("command")), unq(a.get("TargetFile"))
                 if cmd:
-                    ev += _tool_shell(ts, src, cmd, ShellState(norm_path(unq(a.get("Cwd")) or None), ctx.home), "antigravity", out, **kw)
+                    ev += _tool_shell(ts, src, cmd, ShellState(norm_path(unq(a.get("Cwd")) or None), ctx.home,
+                                                                  memory=ctx.memory("antigravity", sid)), "antigravity", out, **kw)
                     if status != "executed":
                         ev.append(Event(ts, "agent", src, "proposal", _snippet(cmd), "command without a successful result", "antigravity",
                                         status="proposed", command=cmd, session=sid, foreign=fgn))
                 elif tgt:
                     full = norm_path(tgt)
+                    if full and status == "executed":
+                        ctx.memory("antigravity", sid).wrote(full, unq(a.get("CodeContent")) if tc.get("name") == "write_to_file" else None)
                     ev.append(Event(ts, "agent", src, "create" if tc.get("name") == "write_to_file" and _ag_arg(str(a.get("Overwrite"))).lower() != "true"
                                     else "content_modify", tgt, str(tc.get("name")), "antigravity", paths=[full] if full else [], **kw))
                 else:

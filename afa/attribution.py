@@ -440,6 +440,8 @@ def attribute(events, ctx):
     ctx.idle_sessions = uncollected_session_activity(ctx)
     ctx.agent_runs = agent_runs(events, ctx)
     ctx.agent_times = [(e.ts, e.actor_family) for e in events if e.layer == "agent" and e.ts and not e.foreign and e.actor_family in AGENTS]
+    ctx.screen = [(e.t0 or e.ts, e.t1 or e.ts, e.gui, "%s%s `%s`" % (ACTOR_LABEL.get(e.actor_family, e.actor_family), " " + kst_str(e.ts) if e.ts else "", e.target[:80]))
+                  for e in events if e.gui is not None and e.layer == "agent" and e.origin == "agent" and not e.foreign and e.status != "attempt"]
     for u in units:
         u["shared"] = shared.get((u["path"], _win_key(u["g"])), {}) if u["g"] else {}
         findings.append(_judge_unit(u, ctx, office, sfl, proposals, unresolved_agent, agent_paths, una, missing_stores))
@@ -601,6 +603,9 @@ def _judge_unit(u, ctx, office, sfl, proposals, unresolved_agent, agent_paths, u
     managed = program_path(path)
     # The original location in the Trash is written by Finder, so a script in the folder does not explain it.
     ran = [d for a, b, w, d in ctx.agent_runs if path.startswith(w) and _overlap(a, b, g["t0"], g["t1"])] if g and g["t1"] and not u["origin"] else []
+    # An agent that operated an app that can perform the action. Without a time on either side it may have been this change.
+    screen = [d for a, b, app, d in ctx.screen if (not app or gui_can(app, action, ext_of(path), writer))
+              and (a is None or not g or not g["t1"] or _overlap(a, b, g["t0"], g["t1"]))]
     base = path.rsplit("/", 1)[-1]
     rec = [desc(c) for p in dict.fromkeys(related) for c in agent_paths.get(p, [])]
     rec += ["unresolved agent command mentions this name: `%s`" % e.target[:100] for e in unresolved_agent if base in (e.command or "")]
@@ -613,7 +618,7 @@ def _judge_unit(u, ctx, office, sfl, proposals, unresolved_agent, agent_paths, u
         "trash_origin": ["%s from %s" % (e.links[0][1], e.links[0][0]) for e in u["origin"]],
         "human_exec": [desc(c) for c in human], "human_fse": fse_d if human and g and g["t1"] else [], "proposal": [desc(p) for p in match[:3]],
         "agent_record": rec, "session_deleted": deleted, "sessions_uncollected": missing_stores,
-        "program_path": [managed] if managed else [], "agent_running": ran,
+        "program_path": [managed] if managed else [], "agent_running": ran, "agent_screen": screen,
         "cli_ambiguous": [desc(c) for c in u["cli_ambiguous"]], "agents": [c.actor_family for c in ag],
         "proposer": match[0].actor_family if match else None, "unavailable": una,
     }
@@ -688,7 +693,8 @@ def _judge_unit(u, ctx, office, sfl, proposals, unresolved_agent, agent_paths, u
     if cond:
         notes.append("`find` removes only files that meet its conditions (%s); the matching files are not recorded" % cond)
     if at:
-        notes.append("recorded result: " + at[0].reason)
+        notes.append(("another attempt in this window: " if ex else "recorded result: ") + at[0].reason)
+    if at and not ex:
         notes.append("FSEvents show a matching change in the same window despite the failure; its executor is not established" if g
                      else "no matching change in the attempt window; final state: " + state)
     if len(human) < len(human_all):

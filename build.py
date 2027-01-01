@@ -9,7 +9,7 @@ import ast, os, sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 TARGET = os.path.join(HERE, "afa_live_v3.py")
 # A module may import only from modules listed before it.
-ORDER = ["config", "paths", "commands", "accounts", "formats", "context", "collect_os", "collect_agents", "sources",
+ORDER = ["config", "paths", "pycode", "commands", "accounts", "formats", "context", "collect_os", "collect_agents", "sources",
          "rules", "attribution", "live", "report", "launcher", "cli"]
 HEAD = '''#!/usr/bin/env python3
 # -*- coding: utf-8 -*-

@@ -4,8 +4,8 @@ Attributes file actions on macOS to the user or to an AI agent (Claude Code, Cla
 Every finding lists the evidence that was met, the evidence that is missing and the rule that was applied.
 
 Findings have two levels. **Confirmed**: a record of who gave the command matches a change to the same file.
-**Presumed** (user, GUI): the records show that a GUI was used, not who used it. A warning is added when an agent was
-active in the same time window.
+**Presumed** (user, GUI): the records show that a GUI was used, not who used it. No user is presumed when an agent
+operated an app that can perform the action in the same time window; for other agent activity a warning is added.
 
 ## Use
 
@@ -34,6 +34,12 @@ It copies the files that the rules use, with their original times, records the S
 - Claude Cowork sessions also need `ccl_chromium_reader`.
 - On Windows turn on long paths (`LongPathsEnabled`) and use a short output path; a file whose path is too long is
   reported as not complete. The output folder holds personal data of the examined user.
+
+### Scripts
+
+Python code that an agent ran is parsed, not executed, to find the paths it builds. The text of a script is known when an
+earlier command of the same session wrote it. Paths that depend on input, on file content or on a counter stay unresolved.
+When the recorded output shows that a script stopped with an error, the steps after the error are not counted as executed.
 
 ## Development
 

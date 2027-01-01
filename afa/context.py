@@ -4,6 +4,7 @@ import re
 
 from .paths import home_owner
 from .accounts import _ACCT_KEYS
+from .commands import SessionMemory
 
 # ───────────────────────── report and collection state ─────────────────────────
 
@@ -85,6 +86,11 @@ class Context:
         self.windows_trusted = True
         self.fse_kept_all = True
         self.log_windows = None                # time windows of the FSEvents logs, filled on first use
+        self.screen = []                       # (t0, t1, app, description) of agents operating the screen
+        self.memories = {}                     # (agent, session) -> what its commands did to files so far
+
+    def memory(self, agent, session):
+        return self.memories.setdefault((agent, session), SessionMemory())
 
     @property
     def user(self):

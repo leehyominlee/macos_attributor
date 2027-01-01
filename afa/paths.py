@@ -67,12 +67,13 @@ class Event:
     """One record. status: executed | attempt | unknown | proposed | observed."""
     __slots__ = ("ts", "t0", "t1", "layer", "source", "action", "target", "detail", "actor_family", "paths",
                  "inputs", "links", "status", "origin", "reason", "session", "foreign", "unresolved",
-                 "path_basis", "command", "node", "flags", "eid", "count", "only_if", "file_type", "clock")
+                 "path_basis", "command", "node", "flags", "eid", "count", "only_if", "file_type", "clock", "gui")
 
     def __init__(self, ts, layer, source, action, target="", detail="", actor_family=None, **kw):
         self.ts, self.layer, self.source, self.action = ts, layer, source, action
         self.target, self.detail, self.actor_family = target, detail, actor_family
         self.only_if = self.file_type = None    # `find` conditions that were not evaluated; f or d
+        self.gui = None                         # agent operated the screen: bundle id of the app, "" if not recorded
         self.clock = None                       # disagreement between two times of the same record
         self.t0 = self.t1 = self.reason = self.session = self.origin = self.node = self.eid = None
         self.paths, self.inputs, self.links, self.unresolved, self.flags = [], [], [], [], ()

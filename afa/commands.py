@@ -4,14 +4,15 @@ import posixpath, re
 
 from .config import OFFICE_EXT, ext_of
 from .paths import Event, in_trash, norm_path
+from .pycode import PyReader
 
 # ───────────────────────── shell command parsing ─────────────────────────
 
 def shell_split(cmd):
-    """Split a command line into statements: {words, redirs, heredoc}. Each word is a list of
+    """Split a command line into statements: {words, redirs, heredoc, quoted}. Each word is a list of
     (text, mode) pieces with mode 'lit' (literal), 'dq' (double-quoted) or 'raw' (unquoted)."""
     stmts, words, redirs, cur = [], [], [], None
-    pending, here = [], None
+    pending, here, quoted = [], None, True
     i, n = 0, len(cmd)
     want, chain = None, 0
 
@@ -19,7 +20,7 @@ def shell_split(cmd):
         nonlocal cur, want
         if cur is not None:
             if want == "<<":
-                pending.append("".join(t for t, _ in cur))
+                pending.append(("".join(t for t, _ in cur), any(m != "raw" for _, m in cur)))
             elif want:
                 redirs.append((want, cur))
             else:
@@ -28,11 +29,11 @@ def shell_split(cmd):
             want = None
 
     def end():
-        nonlocal words, redirs, here
+        nonlocal words, redirs, here, quoted
         flush()
         if words or redirs:
-            stmts.append({"words": words, "redirs": redirs, "heredoc": here, "chain": chain})
-        words, redirs, here = [], [], None
+            stmts.append({"words": words, "redirs": redirs, "heredoc": here, "quoted": quoted, "chain": chain})
+        words, redirs, here, quoted = [], [], None, True
 
     def add(t, mode):
         nonlocal cur
@@ -80,7 +81,7 @@ def shell_split(cmd):
             flush()
             if pending:
                 k = i + 1
-                for tag in pending:
+                for tag, quoted in pending:
                     body = []
                     while k < n:
                         e = cmd.find("\n", k); e = n if e < 0 else e
@@ -116,7 +117,7 @@ def shell_split(cmd):
     return stmts
 
 
-_VAR = re.compile(r"\$(?:\{([A-Za-z_]\w*)\}|([A-Za-z_]\w*))")
+_VAR = re.compile(r"\$(?:\{([A-Za-z_]\w*|\d)\}|([A-Za-z_]\w*|\d))")
 
 
 def expand_word(word, env):
@@ -166,10 +167,31 @@ _SHELLS = {"sh", "bash", "zsh", "dash"}
 _INTERP = re.compile(r"^(?:python[\d.]*|node|ruby|perl)$")
 
 
+class SessionMemory:
+    """What the earlier commands of one session did to files: the text of scripts that were written, files that were
+    written and files that were read. It explains a later command that only runs a script or renames a temporary file."""
+
+    def __init__(self):
+        self.files, self.made, self.read = {}, set(), set()
+        self.runs = []                          # scripts of the current command, also those that touch no file
+
+    def copy(self):
+        m = SessionMemory()
+        m.files, m.made, m.read = dict(self.files), set(self.made), set(self.read)
+        return m
+
+    def wrote(self, path, text=None):
+        if path:
+            self.made.add(path); self.files.pop(path, None)
+            if isinstance(text, str) and len(text) <= 200000:
+                self.files[path] = text
+
+
 class ShellState:
     """Working directory and variables carried across statements (and across history entries)."""
 
-    def __init__(self, cwd=None, home=None, known_dirs=None):
+    def __init__(self, cwd=None, home=None, known_dirs=None, memory=None):
+        self.memory = memory or SessionMemory()
         self.cwd, self.home, self.known = cwd, home, known_dirs
         self.basis = "cwd recorded" if cwd else "cwd unknown"
         self.env = {"HOME": [home]} if home else {}
@@ -200,6 +222,56 @@ class ShellState:
 def _op(action, paths=(), inputs=(), links=(), unresolved=(), note=""):
     return {"action": action, "paths": [p for p in paths if p], "inputs": [p for p in inputs if p],
             "links": [l for l in links if l[0] and l[1]], "unresolved": list(unresolved), "note": note}
+
+
+_WRITES = ("content_modify", "create", "archive")
+_READERS = {"cat", "sed", "gsed", "grep", "egrep", "rg", "awk", "head", "tail", "cut", "sort", "uniq", "tr", "jq", "iconv", "unzip", "zipinfo",
+            "textutil", "pandoc", "less", "more", "strings", "xxd", "xmllint", "perl", "ruby", "node"}
+
+
+def follow_files(ops, state):
+    """Adds the content change of a file that was replaced by a temporary file: the session read the file, wrote another
+    one and renamed that over it. Updates the memory of the session."""
+    out, mem = [], state.memory
+    for o in ops:
+        out.append(o)
+        if o["action"] in _WRITES:
+            for p in o["paths"]:
+                mem.wrote(p)
+        for s, d in o["links"]:
+            if s in mem.made and d in mem.read and not in_trash(d):
+                out.append(dict(o, action="content_modify", paths=[d], inputs=[s], links=[], unresolved=[], note="replaced by a file written in the same session (%s)" % o["note"]))
+            text = mem.files.get(s)
+            if s in mem.made:
+                mem.wrote(d, text)
+            mem.made.discard(s); mem.files.pop(s, None)
+        if o["action"] == "file_copy" and o["paths"] and o["paths"][0] in mem.read and any(i in mem.made for i in o["inputs"]):
+            out.append(dict(o, action="content_modify", note="overwritten by a file written in the same session (%s)" % o["note"]))
+        if o["action"] in ("file_delete", "secure_delete", "trash", "file_move") and not o.get("only_if"):
+            for p in o["paths"]:                # a later file of this name is another file
+                mem.read.discard(p); mem.made.discard(p); mem.files.pop(p, None)
+        mem.read.update(o["inputs"])
+    return out
+
+
+def _heredoc(st, state):
+    """Text of a here-document. Without quotes around its tag the shell fills in the variables."""
+    text = st["heredoc"]
+    if text and not st["quoted"]:
+        text = _VAR.sub(lambda m: (state.env.get(m.group(1) or m.group(2)) or [m.group(0)])[0], text)
+    return text
+
+
+def _run_file(path, args, state, depth):
+    """Operations of a script whose text an earlier command of the session wrote."""
+    text = state.memory.files.get(path)
+    if text is None:
+        return []
+    if re.match(r"#!.*python", text) or path.endswith(".py"):
+        return script_ops("python", text, state, args, path, depth)
+    sub = ShellState(state.cwd, state.home, state.known, state.memory)
+    sub.basis, sub.env = state.basis, dict(state.env, **{str(i + 1): [a] for i, a in enumerate(args[:9])})
+    return parse_command(text, sub, depth + 1)
 
 
 def parse_command(cmd, state, depth=0):
@@ -267,9 +339,14 @@ def parse_command(cmd, state, depth=0):
                 p = norm_path(v, state.cwd, state.home)
                 if p and not p.startswith("/dev/"):
                     ops.append(_op("content_modify", [p], note="append redirect" if ">>" in rop else "output redirect"))
+        ops[tagged:] = follow_files(ops[tagged:], state)
         if not argv:
             continue
         verb = argv[0].rsplit("/", 1)[-1]
+        if verb == "cat" and st["heredoc"] is not None and len(argv) == 1 and not any(op == ">>" for op, _ in st["redirs"]):
+            for o in ops[tagged:]:
+                for p in o["paths"]:
+                    state.memory.wrote(p, _heredoc(st, state))
         args = argv[1:]
         if verb == "cd":
             tgt = next((a for a in args if not a.startswith("-") or a == "-"), None)
@@ -278,25 +355,39 @@ def parse_command(cmd, state, depth=0):
         if verb in _SHELLS:
             for k, a in enumerate(args):
                 if re.match(r"^-\w*c$", a) and k + 1 < len(args):
-                    sub = ShellState(state.cwd, state.home, state.known)
+                    sub = ShellState(state.cwd, state.home, state.known, state.memory)
                     sub.basis, sub.env = state.basis, dict(state.env)
                     ops += parse_command(args[k + 1], sub, depth + 1)
                     break
             else:
                 if st["heredoc"]:
-                    ops += parse_command(st["heredoc"], state, depth + 1)
+                    ops += parse_command(_heredoc(st, state), state, depth + 1)
+                else:
+                    rest = [a for a in args if not a.startswith("-")]
+                    ops += _run_file(P(rest[0]), rest[1:], state, depth) if rest else []
+            continue
+        if "/" in argv[0] and P(argv[0]) in state.memory.files:
+            ops += _run_file(P(argv[0]), args, state, depth)
             continue
         if _INTERP.match(verb):
-            code = st["heredoc"] or ""
-            inplace = False
+            code = _heredoc(st, state) or ""
+            label, python = "<stdin>", verb.startswith("python")
+            inplace = module = False
             rest = []
             k = 0
             while k < len(args):
                 a = args[k]
-                if a in ("-c", "-e", "--eval", "-") or re.match(r"^-\w*e$", a):
+                if python and a in ("-W", "-X") and not rest:
+                    k += 1
+                elif python and re.match(r"^-[A-Za-z]*m$", a) and not rest:
+                    module = True; break
+                elif rest and python:
+                    rest.append(a)              # an argument of the script
+                elif a in ("-c", "-e", "--eval", "-") or re.match(r"^-\w*e$", a) or (python and re.match(r"^-[A-Za-z]*c$", a)):
                     inplace = inplace or bool(re.match(r"^-\w*i", a))
                     if a != "-" and k + 1 < len(args):
-                        code += "\n" + args[k + 1]; k += 1
+                        code += ("\n" if code else "") + args[k + 1]; k += 1
+                        label = "<string>"
                 elif re.match(r"^-\w*i", a) and verb in ("perl", "ruby"):
                     inplace = True
                 elif not a.startswith("-"):
@@ -305,9 +396,13 @@ def parse_command(cmd, state, depth=0):
             if inplace:
                 ops.append(_op("content_modify", [P(a) for a in rest], note=verb + " in-place edit"))
             elif code:
-                ops += code_ops(code, state, rest)
+                ops += script_ops(verb, code, state, rest, label, depth)
+            elif rest and not module and P(rest[0]) in state.memory.files:
+                ops += script_ops(verb, state.memory.files[P(rest[0])], state, rest[1:], P(rest[0]), depth)
             continue
-        ops += _verb_ops(verb, args, bad, P, state)
+        ops += follow_files(_verb_ops(verb, args, bad, P, state), state)
+        if verb in _READERS:
+            state.memory.read.update(p for p in (P(a) for a in args if not a.startswith("-")) if p)
     return ops
 
 
@@ -647,6 +742,43 @@ def _eval_expr(e, env, home):
     return None
 
 
+def script_ops(verb, code, state, argv, label, depth):
+    """Operations of code passed to an interpreter. Python is parsed; other languages, and text that is not valid
+    Python, are searched line by line."""
+    if not verb.startswith("python"):
+        return follow_files(code_ops(code, state, argv), state)
+    reader = PyReader(state.cwd, state.home, argv, state.known)
+    try:
+        acts = reader.read(code)
+    except (SyntaxError, ValueError):
+        return follow_files(code_ops(code, state, argv), state)
+    run = {"label": label, "lines": code.count("\n") + 1, "stops": reader.stops}
+    ops, mem = [], state.memory
+    mem.runs.append(run)
+    for a in acts:
+        act, p = a["action"], a.get("path")
+        if act is None:
+            if p:
+                mem.read.add(p)
+            continue
+        if act == "shell":
+            sub = ShellState(a["cwd"], state.home, state.known, mem)
+            sub.basis, sub.env = state.basis, dict(state.env)
+            new = parse_command(a["line"], sub, depth + 1)
+        else:
+            if act == "replaced":
+                act = "content_modify" if p in mem.read or p in mem.made else "create"
+            if p and act == "file_delete":
+                act = "mru_wipe" if _is_mru(p) else "trash_empty" if in_trash(p) else act
+            new = [_op(act, [p], a["inputs"], [(p, a["to"])], [] if p else [a["expr"]], a["note"])]
+            new[0]["only_if"] = a["only_if"]
+            new = follow_files(new, state)
+        for o in new:
+            o.update(run=run, top=a["top"], cond=a["cond"])
+        ops += new
+    return ops
+
+
 def code_ops(code, state, argv):
     env = {"sys.argv[%d]" % (i + 1): a for i, a in enumerate(argv)}
     loaded, made, ops = {}, {}, []
@@ -725,6 +857,8 @@ def code_ops(code, state, argv):
                     add("file_move", [recv, args[0]], "Path.rename", links=True)
             elif fn in ("copy", "copy2", "copyfile", "copytree", "copyFileSync") and recv in ("shutil", "fs") and len(args) >= 2:
                 add("file_copy", [args[1]], fn, inputs=[args[0]])
+            elif fn in ("readFileSync", "readFile") and args:
+                state.memory.read.add(ev(args[0]))
             elif fn in ("utime", "utimes", "utimesSync") and args:
                 add("timestamp_change", [args[0]], fn)
             elif fn in ("write_text", "write_bytes") and recv:
@@ -765,17 +899,53 @@ def _own_error(op, out):
     return any(_ERR_LINE.search(ln) and any(n and n in ln for n in names) for ln in out.split("\n"))
 
 
-def command_events(ts, source, cmd, state, family=None, layer="agent", exit_of_last=None, **kw):
+# Scripted input on the screen, or a Finder script whose target is not in its text: what it changed is not known.
+_SCREEN_SCRIPT = re.compile(r"(?is)System Events.*\b(?:keystroke|key code|click|perform action)\b|\bcliclick\b")
+_FRAME = re.compile(r'File "([^"\n]+)", line (\d+), in <module>')
+
+
+def script_result(op, ops, runs, output, failed):
+    """(status, reason) of an operation of a script that stopped with an error, from the recorded output, or None.
+    The exit code of the whole call often belongs to a later command and hides the error."""
+    run = op.get("run")
+    if not run or not output:
+        return None
+    lines = {x.strip() for x in output.split("\n")}
+    at = next((top for text, top in run["stops"] if text in lines), None)
+    if at is None:
+        name = lambda x: x.rsplit("/", 1)[-1]
+        hits = [int(n) for f, n in _FRAME.findall(output) if name(f) == name(run["label"]) and int(n) <= run["lines"]]
+        if not hits:
+            return None
+        if sum(name(x["label"]) == name(run["label"]) and x["lines"] >= hits[-1] for x in runs) > 1:
+            return "unknown", "a script of this call stopped with an error; the output does not show which one"
+        at = (hits[-1], hits[-1])
+    first, last, simple = op["top"]
+    if last < at[0]:
+        return (None if not failed else ("unknown", "the script stopped with an error after this conditional step") if op["cond"]
+                else ("executed", "the script stopped with an error after this step"))
+    if first > at[1]:
+        return "attempt", "failed: the script stopped with an error before this step"
+    alone = sum(o.get("run") is run and o["top"] == op["top"] for o in ops) == 1
+    return ("attempt", "failed: the script stopped with an error at this step") if simple and alone else \
+        ("unknown", "the script stopped with an error inside this step")
+
+
+def command_events(ts, source, cmd, state, family=None, layer="agent", exit_of_last=None, output="", **kw):
     """Parse a command and return one Event per file operation, or one shell_cmd Event.
     exit_of_last: output of a call that ended with an error code. A shell script returns the code of its last
     statement, so the result of the earlier statements is not recorded unless an error line names their files."""
     show = re.sub(r"\s*\n\s*", " ⏎ ", (cmd or "").strip())[:400]
     out = []
     last = max((s["chain"] for s in shell_split(cmd or "")), default=None) if exit_of_last is not None and not _ERREXIT.search(cmd or "") else None
-    bare = ShellState(None, state.home, state.known)
+    bare = ShellState(None, state.home, state.known, state.memory.copy())
     bare.env = dict(state.env)
     fixed = {p for o in parse_command(cmd, bare) for p in o["paths"]}      # paths that do not depend on the cwd
-    for o in parse_command(cmd, state):
+    before, state.memory.runs = state.memory.copy(), []
+    ops = parse_command(cmd, state)
+    if kw.get("status") == "attempt":           # nothing shows that it wrote its files
+        state.memory.files, state.memory.made, state.memory.read = before.files, before.made, before.read
+    for o in ops:
         if not o["paths"] and not o["unresolved"]:
             continue
         for p in (o["paths"] or [None]):
@@ -785,9 +955,16 @@ def command_events(ts, source, cmd, state, family=None, layer="agent", exit_of_l
             e.only_if, e.file_type = o.get("only_if"), o.get("file_type")
             if last is not None and o["chain"] < last and not _own_error(o, exit_of_last):
                 e.status, e.reason = "unknown", "the exit code belongs to a later statement of the same call"
+            got = None if (kw.get("reason") or "").startswith("blocked") else script_result(o, ops, state.memory.runs, output, kw.get("status") == "attempt")
+            if got and not (kw.get("status") == "unknown" and got[0] == "executed"):
+                e.status, e.reason = got
             e.links = [l for l in o["links"] if l[0] == p]
             e.path_basis = "explicit" if layer == "agent" or p in fixed else state.basis
+            e.gui = "com.apple.finder" if "<AppleScript target>" in e.unresolved else None
             out.append(e)
     if not out:
         out.append(Event(ts, layer, source, "shell_cmd", show, "", family, command=cmd, **kw))
+    if _SCREEN_SCRIPT.search(cmd or ""):
+        for e in out:
+            e.gui = ""
     return out
